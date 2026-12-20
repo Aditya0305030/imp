@@ -1,0 +1,1434 @@
+{
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "262b0d14-b487-40c3-a250-b3c6e734ad11",
+      "name": "When clicking ‘Execute workflow’",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -256,
+        768
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- ════════════════════════════════════════════════════════════════\n-- Result tables, their indexes and the batch table already exist in\n-- \"DataWarehouse\" (owner: dbanalyst) - nothing is created here.\n-- Batch table = dbt's temp table for delete+insert: emptied at the start\n-- of every run (also clears rows left by a run that stopped halfway).\n-- ════════════════════════════════════════════════════════════════\nDELETE FROM \"DataWarehouse\".tasquer_sales_data_batch;\nSELECT 1 AS ok;\n\n-- -- ════════════════════════════════════════════════════════════════\n-- -- Result tables (same as the dbt models):\n-- --   \"DataWarehouse\".tasquer_sales_data      dbt incremental, delete+insert\n-- --   \"DataWarehouse\".tasquer_inventory_data  dbt incremental, append\n-- --   \"DataWarehouse\".tasquer_po_data         dbt table, rebuilt every run\n-- -- CREATE ... IF NOT EXISTS: existing tables and their data are never changed.\n-- -- Only the sales batch table is recreated every run (empty), and it is\n-- -- dropped by 'Local: dbt delete+insert' once its rows are applied.\n-- -- ════════════════════════════════════════════════════════════════\n\n-- -- SALES\n-- CREATE TABLE IF NOT EXISTS \"DataWarehouse\".tasquer_sales_data (\n--     itemtypebrand     TEXT,\n--     channelname       TEXT,\n--     billing_mode      TEXT,\n--     channeltype       TEXT,\n--     orderdate         DATE,\n--     clean_category    TEXT,\n--     pcode             VARCHAR(255),\n--     units_sold        NUMERIC,\n--     mrp               NUMERIC(18, 2),\n--     discount_percent  NUMERIC,\n--     season            VARCHAR(255)\n-- );\n\n-- -- same index as the dbt post_hook\n-- -- CREATE INDEX IF NOT EXISTS idx_tasquer_sales_brand_date_channel_sku\n-- --     ON \"DataWarehouse\".tasquer_sales_data (itemtypebrand, orderdate, channelname, pcode);\n\n-- -- batch table = dbt's temp table for delete+insert (same columns and types as sales_data)\n-- -- DROP TABLE IF EXISTS \"DataWarehouse\".tasquer_sales_data_batch;\n-- CREATE UNLOGGED TABLE \"DataWarehouse\".tasquer_sales_data_batch\n--     (LIKE \"DataWarehouse\".tasquer_sales_data);\n\n-- -- INVENTORY\n-- CREATE TABLE IF NOT EXISTS \"DataWarehouse\".tasquer_inventory_data (\n--     itemtypebrand              TEXT,\n--     \"Inventory Snapshot Date\"  DATE,\n--     \"Facility\"                 VARCHAR,\n--     \"Item Type Name\"           VARCHAR,\n--     \"Item SkuCode\"             VARCHAR(255),\n--     \"Color\"                    VARCHAR,\n--     \"Size\"                     VARCHAR,\n--     \"Brand\"                    VARCHAR,\n--     \"MRP\"                      NUMERIC,\n--     \"Inventory\"                NUMERIC,\n--     \"Category Name\"            VARCHAR\n-- );\n\n-- -- same index as the dbt post_hook\n-- -- CREATE INDEX IF NOT EXISTS idx_tasquer_inventory_brand_date_facility_sku\n-- --     ON \"DataWarehouse\".tasquer_inventory_data (itemtypebrand, \"Inventory Snapshot Date\", \"Facility\", \"Item SkuCode\");\n\n-- -- -- PURCHASE ORDERS\n-- CREATE TABLE IF NOT EXISTS \"DataWarehouse\".tasquer_po_data (\n--     itemtypebrand            TEXT,\n--     \"Brand Name\"             VARCHAR(255),\n--     \"PO Code\"                VARCHAR(255),\n--     \"Item SkuCode\"           VARCHAR(255),\n--     \"Purchase Order Status\"  VARCHAR(255),\n--     \"Pending Quantity\"       INT8,\n--     \"Delivery Date\"          DATE,\n--     \"Facility\"               VARCHAR(255),\n--     updated_at               TIMESTAMPTZ\n-- );",
+        "options": {}
+      },
+      "id": "07eb7e49-71ac-4c32-96d8-76a0a184de74",
+      "name": "Local: create tables (once)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1248,
+        720
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- dbt facility_watermarks: SELECT itemtypebrand, \"Facility\", MAX(\"Inventory Snapshot Date\") FROM <this> GROUP BY 1, 2\nSELECT\n    COALESCE(\n        json_agg(json_build_object(\n            'itemtypebrand',           itemtypebrand,\n            'Facility',                \"Facility\",\n            'Inventory Snapshot Date', max_snapshot_date\n        )),\n        '[]'::json\n    ) AS wm,\n    -- dbt is_incremental(): true when the target table exists (even if empty)\n    (to_regclass('\"DataWarehouse\".tasquer_inventory_data') IS NULL) AS not_built\nFROM (\n    SELECT itemtypebrand, \"Facility\", MAX(\"Inventory Snapshot Date\") AS max_snapshot_date\n    FROM \"DataWarehouse\".tasquer_inventory_data\n    GROUP BY itemtypebrand, \"Facility\"\n) w;",
+        "options": {}
+      },
+      "id": "3400e663-01c9-41fb-8484-02d396636382",
+      "name": "Local: get last inventory date",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        -48,
+        560
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "146cc4bf-e538-496a-9d86-463c20b57c95",
+      "name": "Loop inventory",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        720,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "inputSource": "passthrough"
+      },
+      "id": "90a88efc-5b7b-4932-9caf-92610222efa3",
+      "name": "Start",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        -288,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "b2c",
+              "leftValue": "={{ $('Start').first().json.task }}",
+              "rightValue": "po",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "b007a0d7-12c8-4906-a335-636bbc0a040e",
+      "name": "PO task?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        -32,
+        -64
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "b3c",
+              "leftValue": "={{ $('Start').first().json.task }}",
+              "rightValue": "inventory",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "cc2b726d-23d3-4aa5-a4bf-73b1eea914cb",
+      "name": "Inventory task?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        144,
+        192
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "DELETE FROM \"DataWarehouse\".tasquer_po_data;",
+        "options": {}
+      },
+      "id": "243ad1e4-a3a9-4b53-8a5a-1b55db52b460",
+      "name": "Local: clear PO",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        400,
+        -240
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "\nselect\n\n    'pepe' as itemtypebrand,\n\n    p.\"Brand Name\",\n\n    p.\"PO Code\",\n\n    p.\"Item SkuCode\",\n\n    p.\"Purchase Order Status\",\n\n    sum(p.\"Pending Quantity\") as \"Pending Quantity\",\n\n    p.\"Delivery Date\",\n\n    p.\"Facility\",\n\n    current_timestamp as updated_at\n\nfrom \"DataWarehouse\".pepe_in_unicommerce_purchaseorders p\n\nwhere p.\"Purchase Order Status\" not in ('CANCELLED', 'REJECTED')\n\ngroup by\n\n    p.\"Brand Name\",\n\n    p.\"PO Code\",\n\n    p.\"Item SkuCode\",\n\n    p.\"Purchase Order Status\",\n\n    p.\"Delivery Date\",\n\n    p.\"Facility\"\n\nunion all\n\nselect\n\n    'chumbak' as itemtypebrand,\n\n    c.\"Brand Name\",\n\n    c.\"PO Code\",\n\n    c.\"Item SkuCode\",\n\n    c.\"Purchase Order Status\",\n\n    sum(c.\"Pending Quantity\") as \"Pending Quantity\",\n\n    c.\"Delivery Date\",\n\n    c.\"Facility\",\n\n    current_timestamp as updated_at\n\nfrom \"DataWarehouse\".chumbak_in_unicommerce_purchaseorders c\n\nwhere c.\"Purchase Order Status\" not in ('CANCELLED', 'REJECTED')\n\ngroup by\n\n    c.\"Brand Name\",\n\n    c.\"PO Code\",\n\n    c.\"Item SkuCode\",\n\n    c.\"Purchase Order Status\",\n\n    c.\"Delivery Date\",\n\n    c.\"Facility\"",
+        "options": {}
+      },
+      "id": "f318894c-d5cf-43cf-b024-cafff668fc64",
+      "name": "Server: get PO",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        624,
+        -240
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "value": "DataWarehouse",
+          "mode": "list",
+          "cachedResultName": "DataWarehouse"
+        },
+        "table": {
+          "__rl": true,
+          "mode": "list",
+          "value": "tasquer_po_data"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "706e8d1c-7066-4ba9-9f98-be4767e21249",
+      "name": "Local: insert PO",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        832,
+        -240
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { po_rows: $input.all().length } }];"
+      },
+      "id": "dbde36a4-b2bf-413d-a6bf-7cc4766e0e40",
+      "name": "PO summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1072,
+        -240
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $('Start').first().json.sql }}",
+        "options": {}
+      },
+      "id": "24ead7ab-89db-4933-b317-9b0bb6850e59",
+      "name": "Server: get inventory (dbt model)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        624,
+        80
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "value": "DataWarehouse",
+          "mode": "list",
+          "cachedResultName": "DataWarehouse"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tasquer_inventory_data",
+          "mode": "list",
+          "cachedResultName": "tasquer_inventory_data"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "itemtypebrand",
+              "displayName": "itemtypebrand",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Inventory Snapshot Date",
+              "displayName": "Inventory Snapshot Date",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Facility",
+              "displayName": "Facility",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Item Type Name",
+              "displayName": "Item Type Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Item SkuCode",
+              "displayName": "Item SkuCode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Color",
+              "displayName": "Color",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Size",
+              "displayName": "Size",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Brand",
+              "displayName": "Brand",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "MRP",
+              "displayName": "MRP",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Inventory",
+              "displayName": "Inventory",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Category Name",
+              "displayName": "Category Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "queryBatching": "transaction"
+        }
+      },
+      "id": "36e7a75a-1486-4f71-bad4-9f5222f11d7d",
+      "name": "Local: insert inventory",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        992,
+        16
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $('Server: get inventory (dbt model)').all().filter(i => i.json && i.json.itemtypebrand).length;\nconst st = $('Start').first().json;\nreturn [{ json: { window: st.window, windows: st.windows, from: st.from, to: st.to, inventory_rows: rows } }];"
+      },
+      "id": "ac9b8ef3-0ed5-49ed-bd93-fb4cc62b13cf",
+      "name": "Inventory summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1184,
+        96
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "jsCode": "const MAX_ROWS = 50000;             // max rows per window - lower it if n8n runs out of memory\nconst TASK = 'inventory';\nconst COL  = '\"Inventory Snapshot Date\"';   // date column of the dbt model\nconst SELECT_LIST = `itemtypebrand,\n       TO_CHAR(\"Inventory Snapshot Date\", 'YYYY-MM-DD') AS \"Inventory Snapshot Date\",\n       \"Facility\", \"Item Type Name\", \"Item SkuCode\", \"Color\", \"Size\", \"Brand\", \"MRP\", \"Inventory\", \"Category Name\"`;\n\nconst b = $('Build inventory SQL').first().json;\n\n// rows per day that this run will load (from 'Server: get inventory load start')\nlet nullRows = 0;\nconst dated = [];\nfor (const it of $('Server: get inventory load start').all()) {\n  const j = it.json || {};\n  if (!('n' in j)) continue;                       // empty item = nothing to load\n  const n = Number(j.n) || 0;\n  if (j.d === null || j.d === undefined || j.d === '') nullRows += n;\n  else dated.push({ d: String(j.d).slice(0, 10), n });\n}\ndated.sort((x, y) => (x.d < y.d ? -1 : x.d > y.d ? 1 : 0));\n\n// pack days into windows of at most MAX_ROWS rows (one day is never split)\nconst wins = [];\nlet cur = { from: null, rows: nullRows };\nfor (const x of dated) {\n  if (cur.rows > 0 && cur.rows + x.n > MAX_ROWS) {\n    cur.to = x.d;\n    wins.push(cur);\n    cur = { from: x.d, rows: 0 };\n  }\n  cur.rows += x.n;\n}\ncur.to = null;\nwins.push(cur);\n\nreturn wins.map((w, i) => {\n  const c = [];\n  if (w.from) c.push(`${COL} >= '${w.from}'`);\n  if (w.to)   c.push(`${COL} <  '${w.to}'`);\n  let where = c.length ? c.join(' AND ') : 'TRUE';\n  if (i === 0) where = `(${where}) OR ${COL} IS NULL`;     // NULL dates go in the first window\n  return { json: {\n    task: TASK,\n    window: i + 1,\n    windows: wins.length,\n    from: w.from,\n    to: w.to,\n    expected_rows: w.rows,\n    is_incremental: b.is_incremental,\n    full_refresh: b.full_refresh,\n    truncate: b.full_refresh && i === 0,      // --full-refresh: empty the table once, before window 1\n    sql: `SELECT ${SELECT_LIST}\\nFROM (\\n${b.model}\\n) dbt_model\\nWHERE ${where};`\n  } };\n});"
+      },
+      "id": "e76359b3-167d-4427-8742-45ee2683634f",
+      "name": "Make inventory window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        512,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $workflow.id }}"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "62ded780-5d3f-416d-91ce-32781dbb1e15",
+      "name": "Load one inventory window",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        928,
+        720
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Inventory is append-only (dbt incremental_strategy = 'append').\n-- No TRUNCATE here on purpose: chumbak_ebo_inventory keeps no history in the\n-- source, so this table is its only history and must never be emptied.\nSELECT 1 AS ok;",
+        "options": {}
+      },
+      "id": "493de8cb-f93b-461e-ad5f-6b13f32f639e",
+      "name": "Local: delete this window",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        416,
+        80
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- dbt channel_watermarks: SELECT itemtypebrand, channelname, MAX(orderdate) FROM <this> GROUP BY 1, 2\nSELECT\n    COALESCE(\n        json_agg(json_build_object(\n            'itemtypebrand', itemtypebrand,\n            'channelname',   channelname,\n            'orderdate',     max_orderdate\n        )),\n        '[]'::json\n    ) AS wm,\n    -- empty table = full build from 2024-01-01; table with data = incremental (like dbt)\n    NOT EXISTS (SELECT 1 FROM \"DataWarehouse\".tasquer_sales_data) AS not_built\nFROM (\n    SELECT itemtypebrand, channelname, MAX(orderdate) AS max_orderdate\n    FROM \"DataWarehouse\".tasquer_sales_data\n    GROUP BY itemtypebrand, channelname\n) w;",
+        "options": {}
+      },
+      "id": "3c1417f7-f413-4ad2-ad4a-167b32e47493",
+      "name": "Local: get last sales date",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1440,
+        720
+      ],
+      "executeOnce": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "//\n// ---- dbt config of the original model, and how this workflow does each part ----\n// {{ config(\n//     materialized = 'incremental',\n//     alias = 'tasquer_sales_data',\n//     unique_key = ['itemtypebrand','orderdate','channelname','pcode'],\n//     grants = { \"select\": [\"tasquer\"] },\n//     incremental_strategy = 'delete+insert',\n//     on_schema_change = 'sync_all_columns',\n//     post_hook = \"\n//         CREATE INDEX IF NOT EXISTS idx_tasquer_sales_brand_date_channel_sku\n//         ON dbt_dsarkar.tasquer_sales_data(itemtypebrand, orderdate, channelname, pcode);\n//     \"\n// ) }}\n//\n//   materialized = 'incremental'          -> 'Local: get last sales date' (not_built) + FULL_REFRESH below\n//   unique_key = [itemtypebrand, orderdate, channelname, pcode]\n//   incremental_strategy = 'delete+insert' -> 'Local: dbt delete+insert' (DELETE on these 4 keys, then INSERT)\n//   grants / post_hook index              -> already on \"DataWarehouse\".tasquer_sales_data (owner: dbanalyst)\n//   on_schema_change                       -> not needed: the target table has the model's 11 columns\n//\n// ---- original model notes ----\n// ════════════════════════════════════════════════════════════════\n// NOTE ON MERGE: unique_key now leads with itemtypebrand (it didn't\n// before). Pepe and Chumbak's own Unicommerce feeds can both emit the\n// same raw Channel Name (e.g. 'SHOPIFY', 'AJIO') and, in principle, the\n// same pcode string — without itemtypebrand in the key, a Chumbak\n// delete+insert run could stomp on a Pepe row sharing that key, or vice\n// versa. This requires a full-refresh on first deploy (unique_key\n// changed on an existing incremental table).\n// (n8n: no full refresh needed - \"DataWarehouse\".tasquer_sales_data was\n//  seeded once from dbt_dsarkar.tasquer_sales_data, which already uses this key.)\n// ════════════════════════════════════════════════════════════════\nconst FULL_REFRESH = false;\n\nconst src = $('Local: get last sales date').first().json;\nlet WM = src.wm || [];\nif (typeof WM === 'string') WM = JSON.parse(WM);\nconst notBuilt = src.not_built === true || src.not_built === 'true';\nconst isIncremental = !FULL_REFRESH && !notBuilt;\n\n// ---- dbt model body, copied as-is (config block removed) ----\nconst MODEL = String.raw`WITH\n\n-- ────────────────────────────────────────────────\n-- 1a. PEPE dedup CTEs (unchanged from the existing model)\n-- ────────────────────────────────────────────────\npepe_citr_dedup_by_channel_product AS (\n    SELECT \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\"\n    FROM (\n        SELECT\n            \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Channel Product Id\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".pepe_in_unicommerce_channelitemtypereport\n    ) x\n    WHERE rn = 1\n),\n\npepe_citr_dedup_by_uniware AS (\n    SELECT \"Uniware Sku Code\", \"Channel Product Id\"\n    FROM (\n        SELECT\n            \"Uniware Sku Code\", \"Channel Product Id\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Uniware Sku Code\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".pepe_in_unicommerce_channelitemtypereport\n    ) x\n    WHERE rn = 1\n),\n\npepe_citr_dedup_flipkart_raw AS (\n    SELECT \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\", \"updatedAt\", \"Status Code\"\n    FROM (\n        SELECT\n            \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\", \"updatedAt\", \"Status Code\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Channel Product Id\"\n                ORDER BY (\"Status Code\"='LINKED') DESC, \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".pepe_in_unicommerce_channelitemtypereport\n        WHERE \"Channel Name\" IN ('FLIPKART','FLIPKART_JAIPUR','CUSTOM_FLIPKART_FA')\n          AND \"Uniware Sku Code\" != ''\n    ) x\n    WHERE rn = 1\n),\n\npepe_citr_dedup_flipkart AS (\n    SELECT \"Seller Sku Code\", \"Uniware Sku Code\"\n    FROM (\n        SELECT\n            \"Seller Sku Code\", \"Uniware Sku Code\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Seller Sku Code\"\n                ORDER BY (\"Status Code\"='LINKED') DESC, \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM pepe_citr_dedup_flipkart_raw\n    ) x\n    WHERE rn = 1\n),\n\npepe_uim_dedup AS (\n    SELECT\n        \"Product Code\", \"Category Code\", \"MRP\", \"Tags\"\n    FROM (\n        SELECT\n            \"Product Code\", \"Category Code\", \"MRP\", \"Tags\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Product Code\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".pepe_in_unicommerce_itemmaster\n    ) x\n    WHERE rn = 1\n),\n\npepe_category_map AS (\n    SELECT\n        \"Product Code\",\n        \"MRP\",\n        \"Tags\",\n        CASE UPPER(\"Category Code\")\n            WHEN 'BOXER'                      THEN 'Bottomwear Shorts'\n            WHEN 'BERMUDA'                    THEN 'Bottomwear Shorts'\n            WHEN 'SHORTS'                     THEN 'Bottomwear Shorts'\n            WHEN 'SATIN BOXER'                THEN 'Bottomwear Shorts'\n            WHEN 'BOXER SHORTS'               THEN 'Bottomwear Shorts'\n            WHEN 'WOMENS BOXER'               THEN 'Bottomwear Shorts'\n            WHEN 'MENS BOXER COMBOS'          THEN 'Bottomwear Shorts'\n            WHEN 'WOMEN ACTIVE SHORTS'        THEN 'Bottomwear Shorts'\n            WHEN 'TSHIRT & SHORTS'            THEN 'Bottomwear Shorts'\n            WHEN 'PYJAMA'                     THEN 'Bottomwear'\n            WHEN 'TRACK PANT'                 THEN 'Bottomwear'\n            WHEN 'THERMAL BOTTOM'             THEN 'Bottomwear'\n            WHEN 'BLACK GOLD SLEEPWEAR SET'   THEN 'Bottomwear'\n            WHEN 'CLASSIC SLEEPWEAR PYJAMA'   THEN 'Bottomwear'\n            WHEN 'CLASSIC SLEEPWEAR SET'      THEN 'Bottomwear'\n            WHEN 'ONLY PLAY SLEEPWEAR SET'    THEN 'Bottomwear'\n            WHEN 'SLEEPWEAR'                  THEN 'Bottomwear'\n            WHEN 'THERMAL TOP AND BOTTOM'     THEN 'Bottomwear'\n            WHEN 'TRACKSUIT'                  THEN 'Bottomwear'\n            WHEN 'WOMEN TRACKPANT'            THEN 'Bottomwear'\n            WHEN 'WOMEN ACTIVE PANT'          THEN 'Bottomwear'\n            WHEN 'MENS TRACK COMBO'           THEN 'Bottomwear'\n            WHEN 'GYM VEST'                   THEN 'Top Wear'\n            WHEN 'THERMAL TOP'                THEN 'Top Wear'\n            WHEN 'DEFAULT'                    THEN 'Top Wear'\n            WHEN 'T SHIRT'                    THEN 'Top Wear'\n            WHEN 'DRESS'                      THEN 'Top Wear'\n            WHEN 'LONG DRESS'                 THEN 'Top Wear'\n            WHEN 'SLEEP WEAR SET'             THEN 'Top Wear'\n            WHEN 'WOMEN T-SHIRT'              THEN 'Top Wear'\n            WHEN 'WOMEN TANKTOP'              THEN 'Top Wear'\n            WHEN 'WOMEN SLEEP SET'            THEN 'Top Wear'\n            WHEN 'ACTIVE JACKET'              THEN 'Top Wear'\n            WHEN 'JACKET'              THEN 'Top Wear'\n            WHEN 'BOXY TSHIRT'               THEN 'Top Wear'\n            WHEN 'TSHIRT & PYJAMA'            THEN 'Top Wear'\n            WHEN 'WOMENS FULL SLEEVE T SHIRT' THEN 'Top Wear'\n            WHEN 'VEST'                       THEN 'Innerwear'\n            WHEN 'BRIEF'                      THEN 'Innerwear'\n            WHEN 'TRUNK'                      THEN 'Innerwear'\n            WHEN 'BASIS VEST'                 THEN 'Innerwear'\n            WHEN 'SOCKS'                      THEN 'Innerwear'\n            WHEN 'RIB VEST'                   THEN 'Innerwear'\n            WHEN 'TRUNK -2'                   THEN 'Innerwear'\n            WHEN 'TRUNK -3'                   THEN 'Innerwear'\n            WHEN 'WOMEN SPORTS BRA'           THEN 'Innerwear'\n            WHEN 'WOMEN HIPSTER'              THEN 'Innerwear'\n            WHEN 'HIPSTER'                    THEN 'Innerwear'\n            WHEN 'WOMEN CAMISOLE'             THEN 'Innerwear'\n            WHEN 'CAMISOLE'                   THEN 'Innerwear'\n            ELSE 'Others'\n        END AS clean_category\n    FROM pepe_uim_dedup\n),\n\n-- ────────────────────────────────────────────────\n-- 1b. CHUMBAK dedup CTEs\n--     clean_category = Sub Department (your call), season = itemmaster\n--     \"Tags\" field (no separate \"Season\" column exists on this table)\n-- ────────────────────────────────────────────────\nchumbak_citr_dedup_by_channel_product AS (\n    SELECT \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\"\n    FROM (\n        SELECT\n            \"Channel Product Id\", \"Seller Sku Code\", \"Uniware Sku Code\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Channel Product Id\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".chumbak_in_unicommerce_channelitemtypereport\n        WHERE \"Status Code\" = 'LINKED' AND \"Disabled\" = 'false'\n    ) x\n    WHERE rn = 1\n),\n\nchumbak_uim_dedup AS (\n    SELECT\n        \"Product Code\", \"EAN\", \"Sub Department\", \"MRP\", \"Tags\"\n    FROM (\n        SELECT\n            \"Product Code\", \"EAN\", \"Sub Department\", \"MRP\", \"Tags\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Product Code\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".chumbak_in_unicommerce_itemmaster\n    ) x\n    WHERE rn = 1\n),\n\nchumbak_category_map AS (\n    SELECT\n        \"Product Code\",\n        \"EAN\",\n        \"MRP\",\n        NULLIF(\"Sub Department\", '') AS clean_category,\n        \"Tags\" AS season\n    FROM chumbak_uim_dedup\n),\n\n-- Shared EAN → Uniware SKU bridge, used by the three offline sources below\n-- (chumbak_ebo_sales, shoppers_stop_sales, frangipani_ebo_sales all key\n-- off EAN, not the internal Product Code — verified live: direct\n-- ProductCode/sku_no joins to itemmaster match ~0%, this EAN path\n-- matches 92–100% depending on source).\nchumbak_citr_dedup_by_ean AS (\n    SELECT \"Seller Sku Code\", \"Uniware Sku Code\"\n    FROM (\n        SELECT\n            \"Seller Sku Code\", \"Uniware Sku Code\",\n            ROW_NUMBER() OVER (\n                PARTITION BY \"Seller Sku Code\"\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n            ) AS rn\n        FROM \"DataWarehouse\".chumbak_in_unicommerce_channelitemtypereport\n        WHERE \"Status Code\" = 'LINKED' AND \"Disabled\" = 'false'\n    ) x\n    WHERE rn = 1\n),\n\n-- ────────────────────────────────────────────────\n-- 2. Incremental watermarks — grouped by (itemtypebrand, channelname)\n--    so a shared channel name (e.g. both brands running 'SHOPIFY')\n--    doesn't cross-contaminate the other brand's watermark\n-- ────────────────────────────────────────────────\n{% if is_incremental() %}\nchannel_watermarks AS (\n    SELECT itemtypebrand, channelname, MAX(orderdate) AS max_orderdate\n    FROM {{ this }}\n    GROUP BY itemtypebrand, channelname\n),\n{% endif %}\n\n-- ════════════════════════════════════════════════════════════════\n-- 3a. PEPE source CTEs (unchanged from the existing model)\n-- ════════════════════════════════════════════════════════════════\n-- Amazon Vendor Central shipped units, same source/logic as the DSR's\n-- \"Cocoblu FC\" channel. az_vc_data_final was outdated, so this replaces\n-- that source (previously AMAZON_VC_PORTAL) — see earlier decision.\npepe_amazon_vc_deduped AS (\n    SELECT\n        'pepe'              AS itemtypebrand,\n        'AMAZON_VC'         AS channelname,\n        'Secondary'         AS billing_mode,\n        'B2C'               AS channeltype,\n        CAST(avs.start_date AS DATE) AS orderdate,\n        cm.clean_category,\n        cm.\"Product Code\"   AS pcode,\n        avs.shipped_units   AS units_sold,\n        cm.\"MRP\"            AS mrp,\n        NULL::numeric       AS discount_percent,\n        cm.\"Tags\"           AS season\n    FROM \"DataWarehouse\".pepe_in_amazon_vp_vendor_sales avs\n    LEFT JOIN pepe_citr_dedup_by_channel_product citr\n        ON avs.asin = citr.\"Channel Product Id\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'AMAZON_VC'\n    {% endif %}\n    WHERE avs.shipped_units <> 0\n    {% if is_incremental() %}\n        AND avs.start_date >= cw.max_orderdate\n    {% else %}\n        AND avs.start_date >= '2024-01-01'\n    {% endif %}\n    AND cm.\"MRP\" > 1\n),\n\npepe_uniware_deduped AS (\n    SELECT\n        'pepe'                  AS itemtypebrand,\n        usd.\"Channel Name\"      AS channelname,\n        CASE\n            WHEN usd.\"Channel Name\" IN (\n                'AJIO','AJIO_JAIPUR','AJIO_NEW','MYNTRAPPMP','MYNTRAPPMP_JAIPUR',\n                'SHOPIFY','MEESHO_NEW','FLIPKART','AJIO_DROPSHIP','AMAZON_IN_API',\n                'FLIPKART_JAIPUR','JIOMART','CRED','MYNTRAPPMP_New', 'Cocoblu_BY78I_EXYC', 'COCOBLU_0T6VT_EXYC', 'COCOBLU_JPR'\n            ) THEN 'Secondary'\n            WHEN usd.\"Channel Name\" IN (\n                'PATHWAYS_FK_Qcom','BLINKIT_BLR','COCOBLU_OR_B2B',\n                'Flipkart_SOR_B2B','CUSTOM','SprintPro_B2B.','Zilo_SOR_B2B',\n                'SWIGGY_OR_B2B','CUSTOM_FLIPKART_FA','CUSTOM_MYNTRA_SJIT',\n                'TATA_CLIQ_SOR_B2B','ZEPTO_SOR_B2B','Blinkit_B2B', 'MYNTRA_SOR_B2B',\n                'ZEPTO_OR_B2B','COCOBLU_OR_B2B'\n            ) THEN 'Primary'\n            ELSE 'Unknown'\n        END AS billing_mode,\n        CASE\n            WHEN usd.\"Channel Name\" IN (\n                'AJIO','AJIO_JAIPUR','AJIO_NEW','MYNTRAPPMP','MYNTRAPPMP_JAIPUR',\n                'SHOPIFY','MEESHO_NEW','FLIPKART','AJIO_DROPSHIP','AMAZON_IN_API',\n                'FLIPKART_JAIPUR','JIOMART','CRED','MYNTRAPPMP_New', 'Cocoblu_BY78I_EXYC', 'COCOBLU_0T6VT_EXYC', 'COCOBLU_JPR'\n            ) THEN 'B2C'\n            WHEN usd.\"Channel Name\" IN (\n                'PATHWAYS_FK_Qcom','BLINKIT_BLR','COCOBLU_OR_B2B',\n                'Flipkart_SOR_B2B','CUSTOM','SprintPro_B2B.','Zilo_SOR_B2B', 'MYNTRA_SOR_B2B',\n                'SWIGGY_OR_B2B','CUSTOM_FLIPKART_FA','CUSTOM_MYNTRA_SJIT',\n                'TATA_CLIQ_SOR_B2B','ZEPTO_SOR_B2B','Blinkit_B2B',\n                'ZEPTO_OR_B2B','COCOBLU_OR_B2B'\n            ) THEN 'B2B'\n            ELSE 'Unknown'\n        END AS channeltype,\n        (usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"\n            AT TIME ZONE 'UTC'\n            AT TIME ZONE 'Asia/Kolkata')::date AS orderdate,\n        cm.clean_category,\n        usd.\"Item SKU Code\"     AS pcode,\n        COUNT(*)                AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        ROUND(\n            ((usd.\"MRP\" - usd.\"Selling Price\"::numeric)\n             / NULLIF(usd.\"MRP\", 0) * 100)::numeric, 2\n        ) AS discount_percent,\n        cm.\"Tags\"               AS season\n    FROM \"DataWarehouse\".pepe_in_unicommerce_saleorders usd\n    LEFT JOIN pepe_citr_dedup_by_uniware citr\n        ON usd.\"Item SKU Code\" = citr.\"Uniware Sku Code\"\n    LEFT JOIN pepe_category_map cm\n        ON usd.\"Item SKU Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    JOIN channel_watermarks cw\n        ON cw.itemtypebrand = 'pepe'\n        AND cw.channelname = usd.\"Channel Name\"\n        AND usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"::date >= cw.max_orderdate\n    {% endif %}\n    WHERE usd.\"Sale Order Item Status\" NOT IN ('CANCELLED','UNFULFILLABLE')\n    AND (\n        usd.\"Channel Name\" NOT ILIKE '%CUSTOM%'\n        OR usd.\"Channel Name\" = 'CUSTOM_FLIPKART_FA'\n    )\n    AND usd.\"Channel Name\" NOT IN ('CUSTOM_FLIPKART_FA')\n        AND usd.\"Selling Price\"::numeric > 0\n    GROUP BY\n        (usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"\n            AT TIME ZONE 'UTC'\n            AT TIME ZONE 'Asia/Kolkata')::date,\n        cm.clean_category,\n        usd.\"Item SKU Code\",\n        cm.\"MRP\",\n        cm.\"Tags\",\n        usd.\"Channel Name\",\n        usd.\"MRP\",\n        usd.\"Selling Price\"\n),\n\npepe_blinkit_deduped AS (\n    SELECT\n        'pepe'             AS itemtypebrand,\n        'BLINKIT_PORTAL'   AS channelname,\n        'Secondary'        AS billing_mode,\n        'B2C'              AS channeltype,\n        CAST(qsf.\"date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.qty_sold             AS units_sold,\n        cm.\"MRP\"                 AS mrp,\n        NULL::numeric            AS discount_percent,\n        cm.\"Tags\"                AS season\n    FROM \"DataWarehouse\".blinkit_sales qsf\n    LEFT JOIN pepe_citr_dedup_by_channel_product citr\n        ON qsf.item_id = citr.\"Channel Product Id\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'BLINKIT_PORTAL'\n    {% endif %}\n    WHERE qsf.brand = 'pepe'\n    {% if is_incremental() %}\n        AND qsf.date >= cw.max_orderdate\n    {% endif %}\n),\n\npepe_swiggy_deduped AS (\n    SELECT\n        'pepe'              AS itemtypebrand,\n        'INSTAMART_PORTAL'  AS channelname,\n        'Secondary'         AS billing_mode,\n        'B2C'               AS channeltype,\n        CAST(qsf.\"ordered_date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.units_sold          AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        NULL::numeric           AS discount_percent,\n        cm.\"Tags\"                AS season\n    FROM \"DataWarehouse\".instamart_sale qsf\n    LEFT JOIN pepe_citr_dedup_by_channel_product citr\n        ON qsf.item_code = citr.\"Channel Product Id\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'INSTAMART_PORTAL'\n    {% endif %}\n    WHERE qsf.brand = 'pepe jeans'\n    {% if is_incremental() %}\n        AND qsf.ordered_date >= cw.max_orderdate\n    {% endif %}\n),\n\npepe_zepto_deduped AS (\n    SELECT\n        'pepe'           AS itemtypebrand,\n        'ZEPTO_PORTAL'   AS channelname,\n        'Secondary'      AS billing_mode,\n        'B2C'            AS channeltype,\n        CAST(qsf.\"date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.sales_qty_units     AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        NULL::numeric           AS discount_percent,\n        cm.\"Tags\"               AS season\n    FROM public.zepto_sales qsf\n    LEFT JOIN pepe_citr_dedup_by_channel_product citr\n        ON qsf.sku_number = citr.\"Channel Product Id\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'ZEPTO_PORTAL'\n    {% endif %}\n    WHERE qsf.brand_name = 'Pepe Jeans'\n    {% if is_incremental() %}\n        AND qsf.date >= cw.max_orderdate\n    {% endif %}\n    AND qsf.sales_qty_units > 0\n    AND cm.\"MRP\" > 0\n),\n\npepe_myntra_sor_deduped AS (\n    SELECT\n        'pepe'          AS itemtypebrand,\n        'MYNTRA_SOR'    AS channelname,\n        'Secondary'     AS billing_mode,\n        'B2C'           AS channeltype,\n        CAST(qsf.ord_month AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.qty                 AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        NULL::numeric           AS discount_percent,\n        cm.\"Tags\"               AS season\n    FROM \"DataWarehouse\".myntra_sor_sales_report qsf\n    LEFT JOIN pepe_citr_dedup_by_channel_product citr\n        ON qsf.sku_code = citr.\"Channel Product Id\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'MYNTRA_SOR'\n    {% endif %}\n    WHERE qsf.brands = 'Pepe'\n    {% if is_incremental() %}\n        AND qsf.ord_month >= cw.max_orderdate\n    {% endif %}\n),\n\npepe_flipkart_fbf_deduped AS (\n    SELECT\n        'pepe'              AS itemtypebrand,\n        'FLIPKART_FBF'      AS channelname,\n        'Secondary'         AS billing_mode,\n        'B2C'               AS channeltype,\n        CAST(fo.order_date AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        fo.final_sale_units::numeric AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        NULL::numeric           AS discount_percent,\n        cm.\"Tags\"                AS season\n    FROM \"DataWarehouse\".flipkart_fbf_earnmoresales fo\n    LEFT JOIN pepe_citr_dedup_flipkart citr\n        ON fo.sku_id = citr.\"Seller Sku Code\"\n    LEFT JOIN pepe_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'pepe' AND cw.channelname = 'FLIPKART_FBF'\n    {% endif %}\n    WHERE fo.brand IN ('Pepe Jeans', 'Pepe  Jeans')\n      AND fo.fulfillment_type = 'FBF'\n    {% if is_incremental() %}\n        AND fo.order_date::date >= cw.max_orderdate\n    {% else %}\n        AND fo.order_date::date >= '2024-01-01'\n    {% endif %}\n    AND fo.final_sale_units::numeric <> 0\n    AND cm.\"MRP\" > 1\n),\n\n-- ════════════════════════════════════════════════════════════════\n-- 3b. CHUMBAK source CTEs\n-- ════════════════════════════════════════════════════════════════\nchumbak_amazon_vc_deduped AS (\n    SELECT\n        'chumbak'           AS itemtypebrand,\n        'AMAZON_VC_PORTAL'  AS channelname,\n        'Secondary'         AS billing_mode,\n        'B2C'               AS channeltype,\n        CAST(vs.start_date AS DATE) AS orderdate,\n        cm.clean_category,\n        cm.\"Product Code\"   AS pcode,\n        vs.shipped_units    AS units_sold,\n        cm.\"MRP\"            AS mrp,\n        NULL::numeric       AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".chumbak_in_amazon_vp_vendor_sales vs\n    LEFT JOIN \"DataWarehouse\".chumbak_in_amazon_vp_vendor_catalogue vc\n        ON vs.asin = vc.asin\n    LEFT JOIN chumbak_category_map cm\n        ON vc.ean = cm.\"EAN\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'chumbak' AND cw.channelname = 'AMAZON_VC_PORTAL'\n    {% endif %}\n    WHERE vs.shipped_units <> 0\n    {% if is_incremental() %}\n        AND vs.start_date >= cw.max_orderdate\n    {% else %}\n        AND vs.start_date >= '2024-01-01'\n    {% endif %}\n    AND cm.\"MRP\" > 1\n),\n\nchumbak_uniware_deduped AS (\n    SELECT\n        'chumbak'                AS itemtypebrand,\n        usd.\"Channel Name\"       AS channelname,\n        CASE\n            WHEN usd.\"Channel Name\" IN (\n                'BIGBASKET B2B','BLINKIT B2B','SWIGGY B2B','SWIGGY INSTAMART',\n                'Zepto - KIRANAKART TECHNOLOGIES PVT LTD - B2B','Custom',\n                'CUSTOM_NOON_NAMSHI','Flipkart B2B','Marketing sample',\n                'MYNTRA_B2B','MYNTRA_CUSTOM_B2B',\n                'SAT GURU ENTERPRISES PROP MANOJ GERA RAKHI','VRP Telematics'\n            ) THEN 'Primary'\n            ELSE 'Secondary'\n        END AS billing_mode,\n        CASE\n            WHEN usd.\"Channel Name\" IN (\n                'BIGBASKET B2B','BLINKIT B2B','SWIGGY B2B','SWIGGY INSTAMART',\n                'Zepto - KIRANAKART TECHNOLOGIES PVT LTD - B2B','Custom',\n                'CUSTOM_NOON_NAMSHI','Flipkart B2B','Marketing sample',\n                'MYNTRA_B2B','MYNTRA_CUSTOM_B2B',\n                'SAT GURU ENTERPRISES PROP MANOJ GERA RAKHI','VRP Telematics'\n            ) THEN 'B2B'\n            ELSE 'B2C'\n        END AS channeltype,\n        (usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"\n            AT TIME ZONE 'UTC'\n            AT TIME ZONE 'Asia/Kolkata')::date AS orderdate,\n        cm.clean_category,\n        usd.\"Item SKU Code\"     AS pcode,\n        COUNT(*)                AS units_sold,\n        cm.\"MRP\"                AS mrp,\n        ROUND(\n            ((usd.\"MRP\" - usd.\"Selling Price\"::numeric)\n             / NULLIF(usd.\"MRP\", 0) * 100)::numeric, 2\n        ) AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".chumbak_in_unicommerce_saleorders usd\n    LEFT JOIN chumbak_category_map cm\n        ON usd.\"Item SKU Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    JOIN channel_watermarks cw\n        ON cw.itemtypebrand = 'chumbak'\n        AND cw.channelname = usd.\"Channel Name\"\n        AND usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"::date >= cw.max_orderdate\n    {% endif %}\n    WHERE usd.\"Sale Order Item Status\" NOT IN ('CANCELLED')\n    AND usd.\"Channel Name\" NOT IN (\n        'WONDERSOFT', 'Marketing sample', 'Custom', 'BARTER',\n        'AMAZON_AHARAGANJMALL','AMAZON_AMBIENCEMALL','AMAZON_CG_ROAD',\n        'AMAZON_CITYCENTERGUWAHATI','AMAZON_CMHROAD','AMAZON_COMMERCIALSTREETNEW',\n        'AMAZON_ELANTEMALL','AMAZON_ESPLANADEBHUVANESHWAR','AMAZON GALLERIA MARKET',\n        'AMAZON_GARUDAMALL','AMAZON_HILITECALICUT','AMAZON_INORBITMALAD',\n        'AMAZON_INORBITMALL','AMAZON_JMROAD','AMAZON_LOGIXMALLNOIDA',\n        'AMAZON_LOWERPAREL','AMAZON_MANISQUARE','AMAZON_MANTRIMALL',\n        'AMAZON_NEWBELROAD','AMAZON_OMNI','AMAZON_PACIFICMALLDEHRADUN',\n        'AMAZON_PACIFICMALLDELHI','AMAZON_PAVILLION','AMAZON_PHOENIXBANGALORE',\n        'AMAZON_PHOENIXKURLA','AMAZON_PMCLUCKNOW','AMAZON_SARATHCITYMALL',\n        'AMAZON_SOUTHCITYMALL','AMAZON_VRMALL','AMAZON_ZSQUAREKANPUR',\n        'FLIPKART_AMBIMALLVK','FLIPKART_CMHROAD','FLIPKART GALLERIA MARKET',\n        'FLIPKART_JMROAD','FLIPKART_LOWERPAREL'\n    )\n        AND usd.\"Selling Price\"::numeric > 0\n    GROUP BY\n        (usd.\"Order Date as dd/mm/yyyy hh:MM:ss\"\n            AT TIME ZONE 'UTC'\n            AT TIME ZONE 'Asia/Kolkata')::date,\n        cm.clean_category,\n        usd.\"Item SKU Code\",\n        cm.\"MRP\",\n        cm.season,\n        usd.\"Channel Name\",\n        usd.\"MRP\",\n        usd.\"Selling Price\"\n),\n\nchumbak_blinkit_deduped AS (\n    SELECT\n        'chumbak'           AS itemtypebrand,\n        'BLINKIT_PORTAL'    AS channelname,\n        'Secondary'         AS billing_mode,\n        'B2C'               AS channeltype,\n        CAST(qsf.\"date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.qty_sold             AS units_sold,\n        cm.\"MRP\"                 AS mrp,\n        NULL::numeric            AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".blinkit_sales qsf\n    LEFT JOIN chumbak_citr_dedup_by_channel_product citr\n        ON qsf.item_id = citr.\"Channel Product Id\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'chumbak' AND cw.channelname = 'BLINKIT_PORTAL'\n    {% endif %}\n    WHERE qsf.brand IN ('chumbak')\n    {% if is_incremental() %}\n        AND qsf.date >= cw.max_orderdate\n    {% else %}\n        AND qsf.date >= '2024-01-01'\n    {% endif %}\n),\n\nchumbak_swiggy_deduped AS (\n    SELECT\n        'chumbak'            AS itemtypebrand,\n        'INSTAMART_PORTAL'   AS channelname,\n        'Secondary'          AS billing_mode,\n        'B2C'                AS channeltype,\n        CAST(qsf.\"ordered_date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.units_sold           AS units_sold,\n        cm.\"MRP\"                 AS mrp,\n        NULL::numeric            AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".instamart_sale qsf\n    LEFT JOIN chumbak_citr_dedup_by_channel_product citr\n        ON qsf.item_code = citr.\"Channel Product Id\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'chumbak' AND cw.channelname = 'INSTAMART_PORTAL'\n    {% endif %}\n    WHERE qsf.brand IN ('chumbak','teal by chumbak')\n    {% if is_incremental() %}\n        AND qsf.ordered_date >= cw.max_orderdate\n    {% else %}\n        AND qsf.ordered_date >= '2024-01-01'\n    {% endif %}\n),\n\nchumbak_zepto_deduped AS (\n    SELECT\n        'chumbak'         AS itemtypebrand,\n        'ZEPTO_PORTAL'    AS channelname,\n        'Secondary'       AS billing_mode,\n        'B2C'             AS channeltype,\n        CAST(qsf.\"date\" AS DATE) AS orderdate,\n        cm.clean_category,\n        citr.\"Uniware Sku Code\" AS pcode,\n        qsf.sales_qty_units      AS units_sold,\n        cm.\"MRP\"                 AS mrp,\n        NULL::numeric            AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".zepto_sales qsf\n    LEFT JOIN chumbak_citr_dedup_by_channel_product citr\n        ON qsf.sku_number = citr.\"Channel Product Id\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'chumbak' AND cw.channelname = 'ZEPTO_PORTAL'\n    {% endif %}\n    WHERE qsf.brand_name IN ('Chumbak','Teal by Chumbak')\n    {% if is_incremental() %}\n        AND qsf.date >= cw.max_orderdate\n    {% else %}\n        AND qsf.date >= '2024-01-01'\n    {% endif %}\n    AND qsf.sales_qty_units > 0\n    AND cm.\"MRP\" > 0\n),\n\nchumbak_myntra_sjit_deduped AS (\n    SELECT\n        'chumbak'         AS itemtypebrand,\n        'MYNTRA_SJIT'     AS channelname,\n        'Secondary'       AS billing_mode,\n        'B2C'             AS channeltype,\n        CAST(myn.created_on AS DATE) AS orderdate,\n        cm.clean_category,\n        myn.seller_sku_code AS pcode,\n        COUNT(*)             AS units_sold,\n        cm.\"MRP\"             AS mrp,\n        ROUND(\n            AVG(\n                (myn.total_mrp::numeric - myn.seller_price::numeric)\n                / NULLIF(myn.total_mrp::numeric, 0) * 100\n            )::numeric, 2\n        ) AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".myntra_ppmp_orders_report myn\n    LEFT JOIN chumbak_category_map cm\n        ON myn.seller_sku_code = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw ON cw.itemtypebrand = 'chumbak' AND cw.channelname = 'MYNTRA_SJIT'\n    {% endif %}\n    WHERE myn.brands = 'Chumbak'\n    AND myn.po_type = 'SJIT'\n    AND myn.order_status NOT IN ('cancelled')\n    {% if is_incremental() %}\n        AND CAST(myn.created_on AS DATE) >= cw.max_orderdate\n    {% else %}\n        AND CAST(myn.created_on AS DATE) >= '2024-01-01'\n    {% endif %}\n    GROUP BY\n        CAST(myn.created_on AS DATE),\n        cm.clean_category,\n        myn.seller_sku_code,\n        cm.\"MRP\",\n        cm.season\n),\n\n-- ────────────────────────────────────────────────\n-- 3c. CHUMBAK offline retail (new)\n--     channelname = the store/location itself, so every store surfaces\n--     as its own channel and new stores flow in automatically.\n--     LEFT JOIN + COALESCE on the watermark (not the plain JOIN the\n--     online channels use above) so a brand-new store isn't silently\n--     dropped on its first incremental run for lack of a prior\n--     watermark row — several of these are recently opened kiosks.\n-- ────────────────────────────────────────────────\nchumbak_ebo_deduped AS (\n    SELECT\n        'chumbak'                AS itemtypebrand,\n        ebo.\"StoreName\"          AS channelname,\n        'Secondary'              AS billing_mode,\n        'B2C'                    AS channeltype,\n        ebo.\"BillDate\"           AS orderdate,\n        cm.clean_category,\n        cm.\"Product Code\"        AS pcode,\n        SUM(ebo.\"Quantity\")      AS units_sold,\n        cm.\"MRP\"                 AS mrp,\n        NULL::numeric            AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".chumbak_ebo_sales ebo\n    LEFT JOIN chumbak_citr_dedup_by_ean citr\n        ON LTRIM(ebo.\"EANCode\", '''') = citr.\"Seller Sku Code\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw\n        ON cw.itemtypebrand = 'chumbak'\n        AND cw.channelname = ebo.\"StoreName\"\n    {% endif %}\n    WHERE ebo.\"ProductCode\" IS NOT NULL\n    {% if is_incremental() %}\n        AND ebo.\"BillDate\" >= COALESCE(cw.max_orderdate, '2024-01-01'::date)\n    {% else %}\n        AND ebo.\"BillDate\" >= '2024-01-01'\n    {% endif %}\n    GROUP BY\n        ebo.\"StoreName\",\n        ebo.\"BillDate\",\n        cm.clean_category,\n        cm.\"Product Code\",\n        cm.\"MRP\",\n        cm.season\n),\n\nchumbak_shoppers_stop_deduped AS (\n    SELECT\n        'chumbak'                                   AS itemtypebrand,\n        ss.location                                 AS channelname,\n        'Secondary'                                 AS billing_mode,\n        'B2C'                                        AS channeltype,\n        ss.selling_date                              AS orderdate,\n        cm.clean_category,\n        cm.\"Product Code\"                            AS pcode,\n        SUM(ss.qty_sold)                             AS units_sold,\n        cm.\"MRP\"                                     AS mrp,\n        ROUND(\n            AVG(\n                ss.disc_amt / NULLIF(ss.qty_sold * ss.mrp_per_unit, 0) * 100\n            )::numeric, 2\n        )                                             AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".shoppers_stop_sales ss\n    LEFT JOIN chumbak_citr_dedup_by_ean citr\n        ON ss.gs1_number = citr.\"Seller Sku Code\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw\n        ON cw.itemtypebrand = 'chumbak'\n        AND cw.channelname = ss.location\n    {% endif %}\n    WHERE ss.brand_name = 'Chumbak'\n    {% if is_incremental() %}\n        AND ss.selling_date >= COALESCE(cw.max_orderdate, '2024-01-01'::date)\n    {% else %}\n        AND ss.selling_date >= '2024-01-01'\n    {% endif %}\n    GROUP BY\n        ss.location,\n        ss.selling_date,\n        cm.clean_category,\n        cm.\"Product Code\",\n        cm.\"MRP\",\n        cm.season\n),\n\n-- Frangipani-fed Chumbak store (Bharatiya Mall \"HOG-FRANGIPANI\" counter).\n-- Shared table with Frangipani's own EBO feed — always filter company_name.\n-- item_code EAN join matches 92.2% (3,257/3,533); the gap is a handful of\n-- EANs corrupted into scientific notation upstream (e.g. '8.90761E+12'),\n-- not recoverable in SQL. Left unmatched rather than filtered, since\n-- these are real sales, just missing category/pcode — worth flagging to\n-- whoever owns the Frangipani feed.\nchumbak_frangipani_ebo_deduped AS (\n    SELECT\n        'chumbak'                    AS itemtypebrand,\n        TRIM(fs.from_branch_name)    AS channelname,\n        'Secondary'                  AS billing_mode,\n        'B2C'                        AS channeltype,\n        fs.bill_date                 AS orderdate,\n        cm.clean_category,\n        cm.\"Product Code\"            AS pcode,\n        SUM(fs.sale_qty::numeric)    AS units_sold,\n        cm.\"MRP\"                     AS mrp,\n        NULL::numeric                AS discount_percent,\n        cm.season\n    FROM \"DataWarehouse\".frangipani_ebo_sales fs\n    LEFT JOIN chumbak_citr_dedup_by_ean citr\n        ON fs.item_code = citr.\"Seller Sku Code\"\n    LEFT JOIN chumbak_category_map cm\n        ON citr.\"Uniware Sku Code\" = cm.\"Product Code\"\n    {% if is_incremental() %}\n    LEFT JOIN channel_watermarks cw\n        ON cw.itemtypebrand = 'chumbak'\n        AND cw.channelname = TRIM(fs.from_branch_name)\n    {% endif %}\n    WHERE fs.company_name = 'CHUMBAK'\n    {% if is_incremental() %}\n        AND fs.bill_date >= COALESCE(cw.max_orderdate, '2024-01-01'::date)\n    {% else %}\n        AND fs.bill_date >= '2024-01-01'\n    {% endif %}\n    GROUP BY\n        TRIM(fs.from_branch_name),\n        fs.bill_date,\n        cm.clean_category,\n        cm.\"Product Code\",\n        cm.\"MRP\",\n        cm.season\n)\n\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_amazon_vc_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_uniware_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_blinkit_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_swiggy_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_zepto_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_myntra_sor_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM pepe_flipkart_fbf_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_amazon_vc_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_uniware_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_blinkit_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_swiggy_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_zepto_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_myntra_sjit_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_ebo_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_shoppers_stop_deduped\nUNION ALL\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM chumbak_frangipani_ebo_deduped\n`;\n\n// ---- render {% if is_incremental() %} ... {% else %} ... {% endif %} exactly like dbt ----\nlet sql = MODEL.replace(\n  /\\{%\\s*if is_incremental\\(\\)\\s*%\\}([\\s\\S]*?)(?:\\{%\\s*else\\s*%\\}([\\s\\S]*?))?\\{%\\s*endif\\s*%\\}/g,\n  (m, a, b) => (isIncremental ? a : (b || ''))\n);\n\n// ---- {{ this }} = the watermarks read at the start of this run (like dbt, which\n//      reads them once, before deleting/inserting anything), passed as a literal table ----\nconst wmJson = JSON.stringify(WM).replace(/'/g, \"''\");\nsql = sql.replace(\n  '{{ this }}',\n  `jsonb_to_recordset('${wmJson}'::jsonb) AS this_table(itemtypebrand text, channelname text, orderdate date)`\n);\n\nif (/\\{%|\\{\\{|%\\}|\\}\\}/.test(sql)) throw new Error('dbt template not fully rendered');\n\nreturn [{ json: {\n  is_incremental: isIncremental,\n  full_refresh: !isIncremental,\n  model: sql,\n  // rows per orderdate this run will load (computed on the server) - used to size the windows\n  load_start_sql: `SELECT TO_CHAR(orderdate::date, 'YYYY-MM-DD') AS d, count(*) AS n\\nFROM (\\n${sql}\\n) dbt_model\\nGROUP BY 1;`\n} }];"
+      },
+      "id": "78bd3199-344c-42a3-98f9-0790bd923b92",
+      "name": "Build sales SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1616,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "options": {}
+      },
+      "id": "dfc9b394-8da7-4713-ae3d-553d64f3f546",
+      "name": "Loop sales windows",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [
+        2160,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $workflow.id }}"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "136b1e41-6092-49bd-9050-a44c5a575ff1",
+      "name": "Load one sales window",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2384,
+        784
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "176feb9e-9637-44a3-ab2e-96d8effc3fb3",
+              "leftValue": "={{ $json.itemtypebrand }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "d9945df0-cd08-4268-b840-342695a54df2",
+      "name": "Has sales rows?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        832,
+        336
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- The batch table is recreated at the start of every run ('Local: create\n-- tables'), like dbt's temp table. Windows only ADD to it; it is applied\n-- once, after the last window, by 'Local: dbt delete+insert'.\nSELECT 1 AS ok;",
+        "options": {}
+      },
+      "id": "5d2ef368-b857-4e0a-aa71-a987d35b5879",
+      "name": "Local: empty sales batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        384,
+        336
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $('Start').first().json.sql }}",
+        "options": {}
+      },
+      "id": "47bec365-287e-4176-8ad2-e2a6bafddd64",
+      "name": "Server: get sales (dbt model)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        608,
+        336
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "schema": {
+          "__rl": true,
+          "value": "DataWarehouse",
+          "mode": "list",
+          "cachedResultName": "DataWarehouse"
+        },
+        "table": {
+          "__rl": true,
+          "value": "tasquer_sales_data_batch",
+          "mode": "list",
+          "cachedResultName": "tasquer_sales_data_batch"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "itemtypebrand",
+              "displayName": "itemtypebrand",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "channelname",
+              "displayName": "channelname",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "billing_mode",
+              "displayName": "billing_mode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "channeltype",
+              "displayName": "channeltype",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "orderdate",
+              "displayName": "orderdate",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "dateTime",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "clean_category",
+              "displayName": "clean_category",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "pcode",
+              "displayName": "pcode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "units_sold",
+              "displayName": "units_sold",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "mrp",
+              "displayName": "mrp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "discount_percent",
+              "displayName": "discount_percent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "season",
+              "displayName": "season",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {
+          "queryBatching": "single"
+        }
+      },
+      "id": "7e502da6-9175-4b3d-9b04-596193612316",
+      "name": "Local: insert sales batch",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1040,
+        256
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const rows = $('Server: get sales (dbt model)').all().filter(i => i.json && i.json.itemtypebrand).length;\nconst st = $('Start').first().json;\nreturn [{ json: { window: st.window, windows: st.windows, from: st.from, to: st.to, sales_rows: rows } }];"
+      },
+      "id": "a8772a2e-e874-4b18-b09b-ac183b3d5b73",
+      "name": "Sales summary",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1264,
+        352
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- ════════════════════════════════════════════════════════════════\n-- dbt incremental_strategy = 'delete+insert'\n-- unique_key = (itemtypebrand, orderdate, channelname, pcode)\n-- Runs ONCE per run, after the last window, on the whole batch - the same\n-- statements dbt-postgres runs on its temp table, in one transaction\n-- (Query Batching = Transaction):\n--   incremental : delete target rows whose key is in the batch (plain =, like dbt), insert batch\n--   full build  : empty the table, insert batch (dbt rebuilds the table)\n-- If any window failed, this node never runs and the table is unchanged, like dbt.\n-- ════════════════════════════════════════════════════════════════\nDO $$\nBEGIN\n    IF {{ String($('Build sales SQL').first().json.full_refresh) === 'true' ? 'true' : 'false' }} THEN\n        DELETE FROM \"DataWarehouse\".tasquer_sales_data;\n    END IF;\nEND $$;\n\nDELETE FROM \"DataWarehouse\".tasquer_sales_data t\nUSING \"DataWarehouse\".tasquer_sales_data_batch s\nWHERE NOT {{ String($('Build sales SQL').first().json.full_refresh) === 'true' ? 'true' : 'false' }}\n  AND s.itemtypebrand = t.itemtypebrand\n  AND s.orderdate     = t.orderdate\n  AND s.channelname   = t.channelname\n  AND s.pcode         = t.pcode;\n\nINSERT INTO \"DataWarehouse\".tasquer_sales_data\n      (itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season)\nSELECT itemtypebrand, channelname, billing_mode, channeltype, orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season\nFROM \"DataWarehouse\".tasquer_sales_data_batch;\n\n-- batch applied: empty the helper table for the next run (the table itself stays)\nDELETE FROM \"DataWarehouse\".tasquer_sales_data_batch;\n\nSELECT count(*) AS sales_rows FROM \"DataWarehouse\".tasquer_sales_data;",
+        "options": {
+          "queryBatching": "transaction"
+        }
+      },
+      "id": "aa112b15-fc88-45cd-b79b-8890f6b49d19",
+      "name": "Local: dbt delete+insert",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        2384,
+        608
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Compiles dbt model tasquer_inventory_data the way `dbt run` does.\n//   false = `dbt run`                (is_incremental() = true)\n//   true  = `dbt run --full-refresh` (is_incremental() = false)\n// Like dbt: full build only if the target table does not exist (or FULL_REFRESH).\n// Target table: \"DataWarehouse\".tasquer_inventory_data\n// Timezone: no SET TIME ZONE - the query runs in the server connection's\n// default timezone, the same way the dbt model does (the model sets none).\n// NEVER set FULL_REFRESH = true: chumbak_ebo_inventory keeps no history in the\n// source, this table is its only history.\n// ============================================================\nconst FULL_REFRESH = false;\n\nconst s = $('Local: get last inventory date').first().json;\nlet WM = s.wm || [];\nif (typeof WM === 'string') WM = JSON.parse(WM);\nconst notBuilt = s.not_built === true || s.not_built === 'true';\nconst isIncremental = !FULL_REFRESH && !notBuilt;\n\n// ---- dbt model body, copied as-is (config block removed) ----\nconst MODEL = String.raw`WITH\n\n-- Shared EAN → Uniware SKU bridge for the three offline sources.\n\nchumbak_citr_dedup_by_ean AS (\n\n    SELECT \"Seller Sku Code\", \"Uniware Sku Code\"\n\n    FROM (\n\n        SELECT\n\n            \"Seller Sku Code\", \"Uniware Sku Code\",\n\n            ROW_NUMBER() OVER (\n\n                PARTITION BY \"Seller Sku Code\"\n\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n\n            ) AS rn\n\n        FROM \"DataWarehouse\".chumbak_in_unicommerce_channelitemtypereport\n\n        WHERE \"Status Code\" = 'LINKED' AND \"Disabled\" = 'false'\n\n    ) x\n\n    WHERE rn = 1\n\n),\n\n-- Shoppers Stop inventory has no per-unit MRP column of its own\n\n-- (only actual_retail_value, a stock value) — pull MRP from itemmaster.\n\nchumbak_itemmaster_mrp AS (\n\n    SELECT \"Product Code\", \"MRP\"\n\n    FROM (\n\n        SELECT \"Product Code\", \"MRP\",\n\n            ROW_NUMBER() OVER (\n\n                PARTITION BY \"Product Code\"\n\n                ORDER BY \"updatedAt\" DESC NULLS LAST\n\n            ) AS rn\n\n        FROM \"DataWarehouse\".chumbak_in_unicommerce_itemmaster\n\n    ) x\n\n    WHERE rn = 1\n\n)\n\n{% if is_incremental() %}\n\n,\n\nfacility_watermarks AS (\n\n    SELECT itemtypebrand, \"Facility\", MAX(\"Inventory Snapshot Date\") AS max_snapshot_date\n\n    FROM {{ this }}\n\n    GROUP BY itemtypebrand, \"Facility\"\n\n)\n\n{% endif %}\n\nSELECT\n\n    'pepe'                                AS itemtypebrand,\n\n    p.\"Inventory Snapshot Date\"::DATE     AS \"Inventory Snapshot Date\",\n\n    p.\"Facility\"                          AS \"Facility\",\n\n    p.\"Item Type Name\"                    AS \"Item Type Name\",\n\n    p.\"Item SkuCode\"                      AS \"Item SkuCode\",\n\n    p.\"Color\"                             AS \"Color\",\n\n    p.\"Size\"                              AS \"Size\",\n\n    p.\"Brand\"                             AS \"Brand\",\n\n    p.\"MRP\"                               AS \"MRP\",\n\n    p.\"Inventory\"                         AS \"Inventory\",\n\n    p.\"Category Name\"                     AS \"Category Name\"\n\nFROM \"DataWarehouse\".pepe_in_unicommerce_inventorysnapshot p\n\nWHERE p.\"Inventory Snapshot Date\" >= '2024-01-01'\n\nAND p.\"Inventory\" > 0\n\n{% if is_incremental() %}\n\nAND p.\"Inventory Snapshot Date\"::DATE > (\n\n    SELECT COALESCE(MAX(fw.max_snapshot_date), '1900-01-01'::date)\n\n    FROM facility_watermarks fw\n\n    WHERE fw.itemtypebrand = 'pepe' AND fw.\"Facility\" = p.\"Facility\"\n\n)\n\n{% endif %}\n\nUNION ALL\n\nSELECT\n\n    'chumbak'                             AS itemtypebrand,\n\n    c.\"Inventory Snapshot Date\"::DATE     AS \"Inventory Snapshot Date\",\n\n    c.\"Facility\"                          AS \"Facility\",\n\n    c.\"Item Type Name\"                    AS \"Item Type Name\",\n\n    c.\"Item SkuCode\"                      AS \"Item SkuCode\",\n\n    c.\"Color\"                             AS \"Color\",\n\n    c.\"Size\"                              AS \"Size\",\n\n    c.\"Brand\"                             AS \"Brand\",\n\n    c.\"MRP\"                               AS \"MRP\",\n\n    c.\"Inventory\"                         AS \"Inventory\",\n\n    c.\"Category Name\"                     AS \"Category Name\"\n\nFROM \"DataWarehouse\".chumbak_in_unicommerce_inventorysnapshot c\n\nWHERE c.\"Inventory Snapshot Date\" >= '2024-01-01'\n\nAND c.\"Inventory\" > 0\n\n{% if is_incremental() %}\n\nAND c.\"Inventory Snapshot Date\"::DATE > (\n\n    SELECT COALESCE(MAX(fw.max_snapshot_date), '1900-01-01'::date)\n\n    FROM facility_watermarks fw\n\n    WHERE fw.itemtypebrand = 'chumbak' AND fw.\"Facility\" = c.\"Facility\"\n\n)\n\n{% endif %}\n\nUNION ALL\n\n-- Chumbak EBO stores (Wondersoft) — always \"today\" only, no source history.\n\nSELECT\n\n    'chumbak'                              AS itemtypebrand,\n\n    DATE(ebo.created_at)                   AS \"Inventory Snapshot Date\",\n\n    ebo.\"StoreName\"                        AS \"Facility\",\n\n    ebo.\"ProductName\"                      AS \"Item Type Name\",\n\n    citr.\"Uniware Sku Code\"                AS \"Item SkuCode\",\n\n    ebo.\"Color\"                            AS \"Color\",\n\n    ebo.\"Size\"                             AS \"Size\",\n\n    ebo.\"BrandName\"                        AS \"Brand\",\n\n    NULLIF(ebo.\"MRP\", '')::numeric         AS \"MRP\",\n\n    NULLIF(ebo.\"Stock\", '')::numeric       AS \"Inventory\",\n\n    ebo.\"Department\"                       AS \"Category Name\"\n\nFROM \"DataWarehouse\".chumbak_ebo_inventory ebo\n\nLEFT JOIN chumbak_citr_dedup_by_ean citr\n\n    ON ebo.\"EanCode\" = citr.\"Seller Sku Code\"\n\nWHERE DATE(ebo.created_at) >= '2024-01-01'\n\nAND ebo.\"Stock\"::numeric > 0\n\n{% if is_incremental() %}\n\nAND DATE(ebo.created_at) > (\n\n    SELECT COALESCE(MAX(fw.max_snapshot_date), '1900-01-01'::date)\n\n    FROM facility_watermarks fw\n\n    WHERE fw.itemtypebrand = 'chumbak' AND fw.\"Facility\" = ebo.\"StoreName\"\n\n)\n\n{% endif %}\n\nUNION ALL\n\n-- Shoppers Stop / Home Stop store-level inventory.\n\nSELECT\n\n    'chumbak'                              AS itemtypebrand,\n\n    ss.snapshot_date                       AS \"Inventory Snapshot Date\",\n\n    ss.location                            AS \"Facility\",\n\n    ss.style_desc                          AS \"Item Type Name\",\n\n    citr.\"Uniware Sku Code\"                AS \"Item SkuCode\",\n\n    ss.color_desc                          AS \"Color\",\n\n    ss.size_desc                           AS \"Size\",\n\n    ss.brand_name                          AS \"Brand\",\n\n    im.\"MRP\"                               AS \"MRP\",\n\n    ss.qty_available                       AS \"Inventory\",\n\n    ss.sub_category                        AS \"Category Name\"\n\nFROM \"DataWarehouse\".shoppers_stop_inventory ss\n\nLEFT JOIN chumbak_citr_dedup_by_ean citr\n\n    ON ss.gs1_number = citr.\"Seller Sku Code\"\n\nLEFT JOIN chumbak_itemmaster_mrp im\n\n    ON citr.\"Uniware Sku Code\" = im.\"Product Code\"\n\nWHERE ss.brand_name = 'Chumbak'\n\nAND ss.snapshot_date >= '2024-01-01'\n\nAND ss.qty_available > 0\n\n{% if is_incremental() %}\n\nAND ss.snapshot_date > (\n\n    SELECT COALESCE(MAX(fw.max_snapshot_date), '1900-01-01'::date)\n\n    FROM facility_watermarks fw\n\n    WHERE fw.itemtypebrand = 'chumbak' AND fw.\"Facility\" = ss.location\n\n)\n\n{% endif %}\n\nUNION ALL\n\n-- Frangipani-fed Chumbak counter (Bharatiya Mall \"HOG-FRANGIPANI\").\n\n-- Correction: eancode is blank on every row in this table — barcode is\n\n-- the real EAN column (verified: 881 distinct SKUs matched, not 1).\n\n-- mrp is comma-formatted for ~54% of rows AND blank for 60 rows —\n\n-- strip commas and NULLIF the blanks before casting.\n\nSELECT\n\n    'chumbak'                                              AS itemtypebrand,\n\n    DATE(fi.sync_timestamp)                                AS \"Inventory Snapshot Date\",\n\n    TRIM(fi.branch_name)                                   AS \"Facility\",\n\n    fi.item_name                                           AS \"Item Type Name\",\n\n    citr.\"Uniware Sku Code\"                                AS \"Item SkuCode\",\n\n    fi.colour                                              AS \"Color\",\n\n    fi.size                                                AS \"Size\",\n\n    fi.brand                                               AS \"Brand\",\n\n    NULLIF(REPLACE(fi.mrp, ',', ''), '')::numeric          AS \"MRP\",\n\n    fi.closing_stock::numeric                              AS \"Inventory\",\n\n    fi.category                                            AS \"Category Name\"\n\nFROM \"DataWarehouse\".frangipani_ebo_inventory fi\n\nLEFT JOIN chumbak_citr_dedup_by_ean citr\n\n    ON fi.barcode = citr.\"Seller Sku Code\"\n\nWHERE fi.company_name = 'CHUMBAK'\n\nAND DATE(fi.sync_timestamp) >= '2024-01-01'\n\nAND fi.closing_stock::numeric > 0\n\n{% if is_incremental() %}\n\nAND DATE(fi.sync_timestamp) > (\n\n    SELECT COALESCE(MAX(fw.max_snapshot_date), '1900-01-01'::date)\n\n    FROM facility_watermarks fw\n\n    WHERE fw.itemtypebrand = 'chumbak' AND fw.\"Facility\" = TRIM(fi.branch_name)\n\n)\n\n{% endif %}\n`;\n\n// ---- render {% if is_incremental() %} ... {% else %} ... {% endif %} exactly like dbt ----\nlet model = MODEL.replace(\n  /\\{%\\s*if is_incremental\\(\\)\\s*%\\}([\\s\\S]*?)(?:\\{%\\s*else\\s*%\\}([\\s\\S]*?))?\\{%\\s*endif\\s*%\\}/g,\n  (m, a, b) => (isIncremental ? a : (b || ''))\n);\n\n// ---- {{ this }} = the watermarks read at the start of this run (like dbt, which\n//      reads them once, before inserting anything), passed as a literal table ----\nconst wmJson = JSON.stringify(WM).replace(/'/g, \"''\");\nmodel = model.replace(\n  '{{ this }}',\n  `jsonb_to_recordset('${wmJson}'::jsonb) AS this_table(itemtypebrand text, \"Facility\" text, \"Inventory Snapshot Date\" date)`\n);\nif (/\\{%|\\{\\{|%\\}|\\}\\}/.test(model)) throw new Error('dbt template not fully rendered');\n\nreturn [{ json: {\n  is_incremental: isIncremental,\n  full_refresh: !isIncremental,\n  model,\n  // rows per snapshot date this run will load (computed on the server) - used to size the windows\n  load_start_sql: `SELECT TO_CHAR(\"Inventory Snapshot Date\"::date, 'YYYY-MM-DD') AS d, count(*) AS n\\nFROM (\\n${model}\\n) dbt_model\\nGROUP BY 1;`\n} }];"
+      },
+      "id": "8e7e2b2f-4360-4de4-bb9e-08fdbbb95ef8",
+      "name": "Build inventory SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        144,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $('Build inventory SQL').first().json.load_start_sql }}",
+        "options": {}
+      },
+      "id": "8689cd3a-a14e-4245-af1a-56bca678ae7a",
+      "name": "Server: get inventory load start",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        320,
+        560
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $('Build sales SQL').first().json.load_start_sql }}",
+        "options": {}
+      },
+      "id": "d973f403-d51b-4c60-a810-246cbe726b79",
+      "name": "Server: get sales load start",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1776,
+        720
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================\n// Splits ONE run into windows by NUMBER OF ROWS, so n8n never holds\n// more than MAX_ROWS rows at once.\n//   - normal run (a few thousand rows) -> usually 1 window\n//   - full build (all history)         -> as many windows as needed\n// Windows are cut on orderdate and together cover every date exactly once\n// (first window has no start and also takes NULL dates, last has no end),\n// so the result is identical to one dbt run.\n// No SET TIME ZONE: same server default timezone as 'Build sales SQL'.\n// ============================================================\nconst MAX_ROWS = 50000;            // max rows per window - lower it if n8n runs out of memory\nconst TASK = 'sales';\nconst COL  = 'orderdate';          // date column of the dbt model\nconst SELECT_LIST = `itemtypebrand, channelname, billing_mode, channeltype,\n       TO_CHAR(orderdate, 'YYYY-MM-DD') AS orderdate,\n       clean_category, pcode, units_sold, mrp, discount_percent, season`;\n\nconst b = $('Build sales SQL').first().json;\n\n// rows per day that this run will load (from 'Server: get sales load start')\nlet nullRows = 0;\nconst dated = [];\nfor (const it of $('Server: get sales load start').all()) {\n  const j = it.json || {};\n  if (!('n' in j)) continue;                       // empty item = nothing to load\n  const n = Number(j.n) || 0;\n  if (j.d === null || j.d === undefined || j.d === '') nullRows += n;\n  else dated.push({ d: String(j.d).slice(0, 10), n });\n}\ndated.sort((x, y) => (x.d < y.d ? -1 : x.d > y.d ? 1 : 0));\n\n// pack days into windows of at most MAX_ROWS rows (one day is never split)\nconst wins = [];\nlet cur = { from: null, rows: nullRows };\nfor (const x of dated) {\n  if (cur.rows > 0 && cur.rows + x.n > MAX_ROWS) {\n    cur.to = x.d;\n    wins.push(cur);\n    cur = { from: x.d, rows: 0 };\n  }\n  cur.rows += x.n;\n}\ncur.to = null;\nwins.push(cur);\n\nreturn wins.map((w, i) => {\n  const c = [];\n  if (w.from) c.push(`${COL} >= '${w.from}'`);\n  if (w.to)   c.push(`${COL} <  '${w.to}'`);\n  let where = c.length ? c.join(' AND ') : 'TRUE';\n  if (i === 0) where = `(${where}) OR ${COL} IS NULL`;     // NULL dates go in the first window\n  return { json: {\n    task: TASK,\n    window: i + 1,\n    windows: wins.length,\n    from: w.from,\n    to: w.to,\n    expected_rows: w.rows,\n    is_incremental: b.is_incremental,\n    full_refresh: b.full_refresh,\n    truncate: b.full_refresh && i === 0,      // full build only: empty the table once, before window 1\n    sql: `SELECT ${SELECT_LIST}\\nFROM (\\n${b.model}\\n) dbt_model\\nWHERE ${where};`\n  } };\n});"
+      },
+      "id": "df05a9d4-0859-45af-aecb-b5d47a085699",
+      "name": "Make sales windows",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1936,
+        720
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "176feb9e-9637-44a3-ab2e-96d8effc3fb3",
+              "leftValue": "={{ $json.itemtypebrand }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "1f7a8605-4fde-4f7e-bb5f-6636a0589cdc",
+      "name": "Has inventory rows?1",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        800,
+        80
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 5,
+              "triggerAtMinute": 35
+            },
+            {
+              "triggerAtHour": 17,
+              "triggerAtMinute": 35
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -256,
+        560
+      ],
+      "id": "838ed623-c05f-4590-bed6-8a16f3fb1d41",
+      "name": "Schedule Trigger"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 6,
+              "triggerAtMinute": 30
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        1056,
+        576
+      ],
+      "id": "e36d2bb9-02b0-4d60-a198-6eb47febadfb",
+      "name": "Schedule Trigger2"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [{ json: { task: 'po' } }];"
+      },
+      "id": "7eb99ad0-e296-4f1e-aa05-8f3911f04dc5",
+      "name": "Task: PO",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1888,
+        -48
+      ]
+    },
+    {
+      "parameters": {
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "={{ $workflow.id }}"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      },
+      "id": "2a85ef14-f1fb-4086-aab5-14aeefd340bd",
+      "name": "Load PO",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2096,
+        -48
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "triggerAtHour": 10,
+              "triggerAtMinute": 20
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        1680,
+        -48
+      ],
+      "id": "1bddc268-30b3-4f64-96a5-5627d2b0e800",
+      "name": "Schedule Trigger3"
+    }
+  ],
+  "connections": {
+    "When clicking ‘Execute workflow’": {
+      "main": [
+        [
+          {
+            "node": "Local: get last inventory date",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: create tables (once)": {
+      "main": [
+        [
+          {
+            "node": "Local: get last sales date",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: get last inventory date": {
+      "main": [
+        [
+          {
+            "node": "Build inventory SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop inventory": {
+      "main": [
+        [],
+        [
+          {
+            "node": "Load one inventory window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start": {
+      "main": [
+        [
+          {
+            "node": "PO task?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "PO task?": {
+      "main": [
+        [
+          {
+            "node": "Local: clear PO",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Inventory task?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inventory task?": {
+      "main": [
+        [
+          {
+            "node": "Local: delete this window",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Local: empty sales batch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: clear PO": {
+      "main": [
+        [
+          {
+            "node": "Server: get PO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Server: get PO": {
+      "main": [
+        [
+          {
+            "node": "Local: insert PO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: insert PO": {
+      "main": [
+        [
+          {
+            "node": "PO summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Server: get inventory (dbt model)": {
+      "main": [
+        [
+          {
+            "node": "Has inventory rows?1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: insert inventory": {
+      "main": [
+        [
+          {
+            "node": "Inventory summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make inventory window": {
+      "main": [
+        [
+          {
+            "node": "Loop inventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load one inventory window": {
+      "main": [
+        [
+          {
+            "node": "Loop inventory",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: delete this window": {
+      "main": [
+        [
+          {
+            "node": "Server: get inventory (dbt model)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: get last sales date": {
+      "main": [
+        [
+          {
+            "node": "Build sales SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build sales SQL": {
+      "main": [
+        [
+          {
+            "node": "Server: get sales load start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop sales windows": {
+      "main": [
+        [
+          {
+            "node": "Local: dbt delete+insert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load one sales window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load one sales window": {
+      "main": [
+        [
+          {
+            "node": "Loop sales windows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has sales rows?": {
+      "main": [
+        [
+          {
+            "node": "Local: insert sales batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sales summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: empty sales batch": {
+      "main": [
+        [
+          {
+            "node": "Server: get sales (dbt model)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Server: get sales (dbt model)": {
+      "main": [
+        [
+          {
+            "node": "Has sales rows?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Local: insert sales batch": {
+      "main": [
+        [
+          {
+            "node": "Sales summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build inventory SQL": {
+      "main": [
+        [
+          {
+            "node": "Server: get inventory load start",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Server: get inventory load start": {
+      "main": [
+        [
+          {
+            "node": "Make inventory window",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Server: get sales load start": {
+      "main": [
+        [
+          {
+            "node": "Make sales windows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Make sales windows": {
+      "main": [
+        [
+          {
+            "node": "Loop sales windows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has inventory rows?1": {
+      "main": [
+        [
+          {
+            "node": "Local: insert inventory",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Inventory summary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Local: get last inventory date",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger2": {
+      "main": [
+        [
+          {
+            "node": "Local: create tables (once)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Task: PO": {
+      "main": [
+        [
+          {
+            "node": "Load PO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger3": {
+      "main": [
+        [
+          {
+            "node": "Task: PO",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "87f539f78ce7a80115555c991ff50f93c6ea66bf668a1b55bd9482aa15db20fb"
+  }
+}
