@@ -1,0 +1,916 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 23 * * *"
+            }
+          ]
+        }
+      },
+      "id": "60f82973-1b42-4c64-86aa-819597e657e2",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -432,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// MONITOR CONFIG  —  edit the `tables` list below, nothing else needs changing.\n// ----------------------------------------------------------------------------\n// schema / table : the real PostgreSQL destination table the crawler writes to\n// naiveTimezone  : ONLY used if \"updatedAt\" is `timestamp WITHOUT time zone`.\n//                  'UTC' or 'Asia/Kolkata'. Leave null for timestamptz columns.\n// ============================================================================\nconst CONFIG = {\n  \"crawler\": \"Nykaa Crawler\",\n  \"crawlerKey\": \"nykaa\",\n  \"expectedRun\": \"05:30 AM IST\",\n  \"monitorTime\": \"06:15 AM IST\",\n  \"alertTo\": \"intern.analytics@goatbrandlabs.com\",\n  \"timestampColumn\": \"updatedAt\",\n  \"requiredReports\": null,\n  \"tables\": [\n    {\n      \"report\": \"Sales\",\n      \"schema\": \"DataWarehouse\",\n      \"table\": \"nutriglow_nykaa_sales\",\n      \"naiveTimezone\": null\n    }\n  ]\n};\n\n// Guard against stray spaces in names (quoted identifiers are exact-match)\nCONFIG.timestampColumn = String(CONFIG.timestampColumn).trim();\nCONFIG.tables = CONFIG.tables.map((t) => ({\n  ...t,\n  report: String(t.report).trim(),\n  schema: String(t.schema).trim(),\n  table: String(t.table).trim(),\n  naiveTimezone: t.naiveTimezone ? String(t.naiveTimezone).trim() : null,\n}));\n\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\n\nif (!Array.isArray(CONFIG.tables) || CONFIG.tables.length === 0) {\n  throw new Error('Monitor Config: no tables configured');\n}\nif (CONFIG.requiredReports) {\n  const have = CONFIG.tables.map((t) => t.report);\n  const missing = CONFIG.requiredReports.filter((r) => !have.includes(r));\n  if (missing.length) throw new Error('Monitor Config: missing required report(s): ' + missing.join(', '));\n}\n\nconst values = CONFIG.tables\n  .map((t, i) => `(${i + 1}, ${lit(t.schema)}, ${lit(t.table)})`)\n  .join(',\\n       ');\n\n// pg_catalog is used instead of information_schema: information_schema only\n// lists columns the current user has privileges on, pg_catalog lists all.\nconst typeSql = `\nSELECT v.ord,\n       v.table_schema,\n       v.table_name,\n       r.oid IS NOT NULL AS table_exists,\n       format_type(a.atttypid, a.atttypmod) AS data_type,\n       current_database() AS connected_db,\n       current_user        AS connected_user,\n       (SELECT string_agg('[' || a2.attname || '] len=' || length(a2.attname), ', ')\n          FROM pg_catalog.pg_attribute a2\n         WHERE a2.attrelid = r.oid AND a2.attnum > 0 AND NOT a2.attisdropped\n           AND a2.attname ILIKE '%updated%') AS similar_columns\nFROM (VALUES ${values}) AS v(ord, table_schema, table_name)\nLEFT JOIN LATERAL (SELECT to_regclass(format('%I.%I', v.table_schema, v.table_name))::oid AS oid) r ON true\nLEFT JOIN pg_catalog.pg_attribute a\n       ON a.attrelid = r.oid\n      AND a.attname  = ${lit(CONFIG.timestampColumn)}\n      AND a.attnum > 0\n      AND NOT a.attisdropped\nORDER BY v.ord;`;\n\nreturn [{ json: { ...CONFIG, typeSql } }];"
+      },
+      "id": "a01d6b26-a808-4b5c-9c71-4c31713ec7c4",
+      "name": "Monitor Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -208,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.typeSql }}",
+        "options": {}
+      },
+      "id": "ff100be2-8481-445e-aaf8-3138084e7d35",
+      "name": "Inspect Column Types",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        16,
+        32
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "iMgQAL4GT98qJlJO",
+          "name": "Sheets Connection"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// BUILD FRESHNESS SQL\n// Uses the column types inspected in the previous step to pick the correct\n// timezone conversion per table, then builds ONE UNION ALL query that returns\n// one row per configured table:\n//   SELECT MAX(\"updatedAt\") ... FROM schema.table\n// Tables/columns that are missing or misconfigured become a literal row with\n// check_error set, so they are reported instead of crashing the query.\n// ============================================================================\nconst cfg = $('Monitor Config').first().json;\nconst inputs = $input.all().map((i) => i.json);\n\nconst IST = 'Asia/Kolkata';\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\nconst ident = (s) => '\"' + String(s).replace(/\"/g, '\"\"') + '\"';\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\n\n// Inspection query itself failed (connection, permissions, ...)\nconst failed = inputs.find((r) => r.error);\nif (failed) {\n  return [{ json: { monitorError: 'Column-type inspection failed: ' + errText(failed.error), sql: 'SELECT 1 WHERE false;' } }];\n}\n\nconst col = ident(cfg.timestampColumn);\nconst expectedExpr = `(now() AT TIME ZONE ${lit(IST)})::date::text`;\n\nconst parts = cfg.tables.map((t, idx) => {\n  const ord = idx + 1;\n  const info = inputs.find((r) => Number(r.ord) === ord) || {};\n  const label = `${t.schema}.${t.table}`;\n  const fq = `${ident(t.schema)}.${ident(t.table)}`;\n  const dt = info.data_type || null;\n\n  // istExpr: the MAX value expressed as an IST wall-clock `timestamp`\n  let istExpr = null;\n  let err = null;\n\n  if (!info.table_exists) {\n    err = `Table ${label} not found (or not visible to the monitoring DB user)`;\n  } else if (!dt) {\n    err = `Column \"${cfg.timestampColumn}\" not found on ${label} (or monitoring DB user lacks privileges on it)`;\n  } else if (dt === 'timestamp with time zone') {\n    // timestamptz is an absolute instant -> render it in IST\n    istExpr = `(MAX(${col}) AT TIME ZONE ${lit(IST)})`;\n  } else if (dt === 'timestamp without time zone') {\n    if (!t.naiveTimezone) {\n      err = `\"${cfg.timestampColumn}\" on ${label} is timestamp WITHOUT time zone; set naiveTimezone ('UTC' or 'Asia/Kolkata') for this table in Monitor Config`;\n    } else {\n      // interpret naive value in its source zone -> instant -> IST wall clock\n      istExpr = `((MAX(${col}) AT TIME ZONE ${lit(t.naiveTimezone)}) AT TIME ZONE ${lit(IST)})`;\n    }\n  } else if (dt === 'date') {\n    // no time component; the stored date is taken as the IST date\n    istExpr = `(MAX(${col})::timestamp)`;\n  } else {\n    err = `\"${cfg.timestampColumn}\" on ${label} has unsupported type \"${dt}\"`;\n  }\n\n  const common = [\n    `${ord} AS ord`,\n    `${lit(t.report)}::text AS report_name`,\n    `${lit(label)}::text AS table_name`,\n    `${lit(dt || '')}::text AS column_type`,\n    `${lit(t.naiveTimezone || '')}::text AS naive_timezone`,\n    `${expectedExpr} AS expected_date`,\n  ].join(', ');\n\n  if (err) {\n    return `SELECT ${common}, NULL::text AS latest_updated_at_raw, NULL::text AS latest_updated_at_ist, NULL::text AS latest_date_ist, ${lit(err)}::text AS check_error`;\n  }\n  return `SELECT ${common}, MAX(${col})::text AS latest_updated_at_raw, to_char(${istExpr}, 'YYYY-MM-DD HH24:MI:SS') AS latest_updated_at_ist, (${istExpr})::date::text AS latest_date_ist, NULL::text AS check_error FROM ${fq}`;\n});\n\nconst sql = parts.map((p) => `(${p})`).join('\\nUNION ALL\\n') + '\\nORDER BY ord;';\nreturn [{ json: { monitorError: null, sql } }];\n"
+      },
+      "id": "5dd3c3c0-7708-482f-84d6-ec5eee07bffa",
+      "name": "Build Freshness SQL",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql }}",
+        "options": {}
+      },
+      "id": "ccda4c8f-02d2-4c57-a0d6-806b30e3fdc6",
+      "name": "Run Freshness Check",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        464,
+        32
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "vix2VPWyDmsWLxl8",
+          "name": "Postgres account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// EVALUATE FRESHNESS\n// ============================================================================\nconst cfg = $('Monitor Config').first().json;\nconst build = $('Build Freshness SQL').first().json;\nconst rows = $input.all().map((i) => i.json);\n\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());\n\nlet monitorError = build.monitorError || null;\nconst failedRow = rows.find((r) => r.error);\nif (!monitorError && failedRow) monitorError = 'Freshness query failed: ' + errText(failedRow.error);\n\nconst dataRows = rows.filter((r) => r.report_name);\nif (!monitorError && dataRows.length !== cfg.tables.length) {\n  monitorError = `Expected ${cfg.tables.length} result rows, got ${dataRows.length}`;\n}\n\nconst expectedDate = (dataRows[0] && dataRows[0].expected_date) || istToday;\n\nconst results = dataRows.map((r) => {\n  let status, issue;\n  if (r.check_error) {\n    status = 'CHECK_ERROR';\n    issue = r.check_error;\n  } else if (!r.latest_date_ist) {\n    status = 'NO_DATA';\n    issue = 'No records in table, or every updatedAt value is NULL';\n  } else if (r.latest_date_ist === r.expected_date) {\n    status = 'FRESH';\n    issue = '';\n  } else if (r.latest_date_ist < r.expected_date) {\n    const days = Math.round((Date.parse(r.expected_date) - Date.parse(r.latest_date_ist)) / 86400000);\n    status = 'STALE';\n    issue = `Latest updatedAt is ${days} day(s) old (${r.latest_date_ist}); no rows were updated today (IST)`;\n  } else {\n    status = 'FUTURE_TIMESTAMP';\n    issue = `Latest updatedAt date ${r.latest_date_ist} is after today (${r.expected_date})`;\n  }\n  return {\n    crawler: cfg.crawler,\n    report: r.report_name,\n    table: r.table_name,\n    column_type: r.column_type,\n    latest_updated_at_raw: r.latest_updated_at_raw,\n    latest_updated_at_ist: r.latest_updated_at_ist ? r.latest_updated_at_ist + ' IST' : null,\n    expected_date: r.expected_date,\n    status,\n    issue,\n  };\n});\n\nconst failing = results.filter((r) => r.status !== 'FRESH');\n\nlet overall;\nif (monitorError) {\n  overall = 'MONITOR_ERROR';\n} else if (cfg.crawlerKey === 'minutes') {\n  if (failing.length === 0) overall = 'ALL_TABLES_FRESH';\n  else if (failing.length === results.length) overall = 'ALL_TABLES_STALE';\n  else overall = 'PARTIAL_DATA_STALE';\n} else {\n  if (failing.length === 0) overall = 'DATA_FRESH';\n  else if (failing.some((r) => r.status === 'CHECK_ERROR')) overall = 'CHECK_ERROR';\n  else if (failing.some((r) => r.status === 'NO_DATA')) overall = 'NO_DATA';\n  else overall = 'DATA_STALE';\n}\n\nconst needsAlert = Boolean(monitorError) || failing.length > 0;\n\n// ----------------------------- email ---------------------------------------\nconst reportsFailing = failing.map((r) => r.report).join(', ');\nconst fmtDate = (d) => {\n  try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); }\n  catch (e) { return d; }\n};\nconst statusLabel = {\n  STALE: 'Data not updated', NO_DATA: 'No data found', CHECK_ERROR: 'Check error', FUTURE_TIMESTAMP: 'Invalid timestamp',\n};\n\nconst subject = monitorError\n  ? `[Action Required] ${cfg.crawler} – Freshness check could not be completed (${fmtDate(expectedDate)})`\n  : `[Action Required] ${cfg.crawler} – ${reportsFailing} data not updated for ${fmtDate(expectedDate)}`;\n\nconst cell = 'padding:8px 12px;border-bottom:1px solid #eee;font-size:14px;color:#333';\nconst label = cell + ';color:#666;width:170px;white-space:nowrap';\n\nconst detailBlock = (r) => `\n<table cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;width:100%;max-width:640px;border:1px solid #e5e5e5;border-radius:6px;margin:12px 0\">\n  <tr><td style=\"${label}\">Crawler</td><td style=\"${cell}\"><b>${esc(r.crawler)}</b></td></tr>\n  <tr><td style=\"${label}\">Report</td><td style=\"${cell}\">${esc(r.report)}</td></tr>\n  <tr><td style=\"${label}\">Database table</td><td style=\"${cell}\"><code>${esc(r.table)}</code></td></tr>\n  <tr><td style=\"${label}\">Last updated at</td><td style=\"${cell}\">${esc(r.latest_updated_at_ist || 'No data')}</td></tr>\n  <tr><td style=\"${label}\">Expected date</td><td style=\"${cell}\">${esc(fmtDate(r.expected_date))}</td></tr>\n  <tr><td style=\"${label}\">Status</td><td style=\"${cell}\"><span style=\"background:#fdecea;color:#b3261e;padding:2px 8px;border-radius:4px;font-size:13px\">${esc(statusLabel[r.status] || r.status)}</span></td></tr>\n  <tr><td style=\"${label}\">Details</td><td style=\"${cell}\">${esc(r.issue)}</td></tr>\n</table>`;\n\nconst body = monitorError\n  ? `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> could not be completed today. The status of the data is therefore <b>unknown</b>.</p>\n     <p><b>Error:</b> ${esc(monitorError)}</p>`\n  : `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> found that the following report(s) have <b>not been updated</b> in the database for ${esc(fmtDate(expectedDate))}.</p>\n     ${failing.map(detailBlock).join('')}\n     <p style=\"margin-top:20px\"><b>Recommended action</b></p>\n     <ul style=\"margin-top:4px;color:#333\">\n       <li>Check the crawler's execution log for ${esc(fmtDate(expectedDate))}.</li>\n       <li>Verify whether the source report was available on the portal.</li>\n       <li>Re-run the crawler if required and confirm the table is updated.</li>\n     </ul>`;\n\nconst html = `\n<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#333;line-height:1.5;max-width:680px\">\n  <div style=\"background:#b3261e;color:#fff;padding:12px 16px;border-radius:6px 6px 0 0;font-size:16px\">\n    <b>Data Freshness Alert</b> &nbsp;|&nbsp; ${esc(cfg.crawler)}\n  </div>\n  <div style=\"border:1px solid #e5e5e5;border-top:none;padding:16px;border-radius:0 0 6px 6px\">\n    <p>Dear Team,</p>\n    ${body}\n    <p style=\"color:#666;font-size:13px\">Scheduled crawler run: ${esc(cfg.expectedRun)} &nbsp;•&nbsp; Check performed at: ${esc(cfg.monitorTime)}</p>\n    <p>Regards,<br><b>Data Monitoring System</b><br>GOAT Brand Labs – Analytics</p>\n  </div>\n</div>`;\n\nconst text = html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\\n\\s*\\n/g, '\\n').trim();\n\nreturn [{\n  json: {\n    crawler: cfg.crawler,\n    overall_status: overall,\n    expected_date: expectedDate,\n    needs_alert: needsAlert,\n    monitor_error: monitorError,\n    alert_to: cfg.alertTo,\n    email_subject: subject,\n    email_text: text,\n    email_html: html,\n    results,\n  },\n}];"
+      },
+      "id": "5bdbd9f4-c44d-4eff-8702-281ce40bb838",
+      "name": "Evaluate Freshness",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        672,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "4ceec7ca-3312-4be9-871b-3a6603fd9a81",
+              "leftValue": "={{ $json.needs_alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a246a353-f0f7-4f3b-8305-faa6145f25a6",
+      "name": "Needs Alert?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        896,
+        32
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "dummy.user@goatbrandlabs.com",
+        "toEmail": "={{ $json.alert_to }}",
+        "subject": "={{ $json.email_subject }}",
+        "html": "={{ $json.email_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "3cf9d27a-4fb4-4ef9-a892-1c2c623ab2db",
+      "name": "Send Alert Email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1136,
+        -80
+      ],
+      "webhookId": "1be4959a-a311-4a33-8d43-2efe6b686ec7",
+      "credentials": {
+        "smtp": {
+          "id": "J9j4pgn36XR6n9Oe",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "a2a5a247-dfd6-483a-b189-637f95ce236f",
+      "name": "All Fresh – No Email",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1136,
+        128
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 15 * * *"
+            }
+          ]
+        }
+      },
+      "id": "47611189-e279-4a7c-bb54-0f3f8235490c",
+      "name": "Schedule Trigger1",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -208,
+        544
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// MONITOR CONFIG  —  edit the `tables` list below, nothing else needs changing.\n// ----------------------------------------------------------------------------\n// schema / table : the real PostgreSQL destination table the crawler writes to\n// naiveTimezone  : ONLY used if \"updatedAt\" is `timestamp WITHOUT time zone`.\n//                  'UTC' or 'Asia/Kolkata'. Leave null for timestamptz columns.\n// ============================================================================\nconst CONFIG = {\n  \"crawler\": \"Minutes Crawler\",\n  \"crawlerKey\": \"minutes\",\n  \"expectedRun\": \"02:30 PM IST\",\n  \"monitorTime\": \"03:15 PM IST\",\n  \"alertTo\": \"intern.analytics@goatbrandlabs.com\",\n  \"timestampColumn\": \"updatedAt\",\n  \"requiredReports\": [\"Sales\", \"ATP\", \"Open PO\"],\n  \"tables\": [\n    { \"report\": \"Sales\",   \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_sales\",          \"naiveTimezone\": null },\n    { \"report\": \"ATP\",     \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_inventory\",      \"naiveTimezone\": null },\n    { \"report\": \"Open PO\", \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_purchase_order\", \"naiveTimezone\": null }\n  ]\n};\n\n// Guard against stray spaces in names (quoted identifiers are exact-match)\nCONFIG.timestampColumn = String(CONFIG.timestampColumn).trim();\nCONFIG.tables = CONFIG.tables.map((t) => ({\n  ...t,\n  report: String(t.report).trim(),\n  schema: String(t.schema).trim(),\n  table: String(t.table).trim(),\n  naiveTimezone: t.naiveTimezone ? String(t.naiveTimezone).trim() : null,\n}));\n\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\n\nif (!Array.isArray(CONFIG.tables) || CONFIG.tables.length === 0) {\n  throw new Error('Monitor Config: no tables configured');\n}\nif (CONFIG.requiredReports) {\n  const have = CONFIG.tables.map((t) => t.report);\n  const missing = CONFIG.requiredReports.filter((r) => !have.includes(r));\n  if (missing.length) throw new Error('Monitor Config: missing required report(s): ' + missing.join(', '));\n}\n\nconst values = CONFIG.tables\n  .map((t, i) => `(${i + 1}, ${lit(t.schema)}, ${lit(t.table)})`)\n  .join(',\\n       ');\n\n// pg_catalog instead of information_schema: information_schema hides columns\n// the DB user has no privileges on; pg_catalog lists all.\nconst typeSql = `\nSELECT v.ord,\n       v.table_schema,\n       v.table_name,\n       r.oid IS NOT NULL AS table_exists,\n       format_type(a.atttypid, a.atttypmod) AS data_type,\n       current_database() AS connected_db,\n       current_user        AS connected_user,\n       (SELECT string_agg('[' || a2.attname || '] len=' || length(a2.attname), ', ')\n          FROM pg_catalog.pg_attribute a2\n         WHERE a2.attrelid = r.oid AND a2.attnum > 0 AND NOT a2.attisdropped\n           AND a2.attname ILIKE '%updated%') AS similar_columns\nFROM (VALUES ${values}) AS v(ord, table_schema, table_name)\nLEFT JOIN LATERAL (SELECT to_regclass(format('%I.%I', v.table_schema, v.table_name))::oid AS oid) r ON true\nLEFT JOIN pg_catalog.pg_attribute a\n       ON a.attrelid = r.oid\n      AND a.attname  = ${lit(CONFIG.timestampColumn)}\n      AND a.attnum > 0\n      AND NOT a.attisdropped\nORDER BY v.ord;`;\n\nreturn [{ json: { ...CONFIG, typeSql } }];\n"
+      },
+      "id": "72a8e387-60ba-4498-8c90-9ea5852be23e",
+      "name": "Monitor Config1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        16,
+        544
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.typeSql }}",
+        "options": {}
+      },
+      "id": "b65460e8-7057-489f-be89-39448bc706da",
+      "name": "Inspect Column Types1",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        240,
+        544
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "vix2VPWyDmsWLxl8",
+          "name": "Postgres account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// BUILD FRESHNESS SQL\n// Uses the column types inspected in the previous step to pick the correct\n// timezone conversion per table, then builds ONE UNION ALL query that returns\n// one row per configured table:\n//   SELECT MAX(\"updatedAt\") ... FROM schema.table\n// Tables/columns that are missing or misconfigured become a literal row with\n// check_error set, so they are reported instead of crashing the query.\n// ============================================================================\nconst cfg = $('Monitor Config1').first().json;\nconst inputs = $input.all().map((i) => i.json);\n\nconst IST = 'Asia/Kolkata';\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\nconst ident = (s) => '\"' + String(s).replace(/\"/g, '\"\"') + '\"';\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\n\n// Inspection query itself failed (connection, permissions, ...)\nconst failed = inputs.find((r) => r.error);\nif (failed) {\n  return [{ json: { monitorError: 'Column-type inspection failed: ' + errText(failed.error), sql: 'SELECT 1 WHERE false;' } }];\n}\n\nconst col = ident(cfg.timestampColumn);\nconst expectedExpr = `(now() AT TIME ZONE ${lit(IST)})::date::text`;\n\nconst parts = cfg.tables.map((t, idx) => {\n  const ord = idx + 1;\n  const info = inputs.find((r) => Number(r.ord) === ord) || {};\n  const label = `${t.schema}.${t.table}`;\n  const fq = `${ident(t.schema)}.${ident(t.table)}`;\n  const dt = info.data_type || null;\n\n  // istExpr: the MAX value expressed as an IST wall-clock `timestamp`\n  let istExpr = null;\n  let err = null;\n\n  if (!info.table_exists) {\n    err = `Table ${label} not found (or not visible to the monitoring DB user)`;\n  } else if (!dt) {\n    err = `Column \"${cfg.timestampColumn}\" not found on ${label} (or monitoring DB user lacks privileges on it)`;\n  } else if (dt === 'timestamp with time zone') {\n    // timestamptz is an absolute instant -> render it in IST\n    istExpr = `(MAX(${col}) AT TIME ZONE ${lit(IST)})`;\n  } else if (dt === 'timestamp without time zone') {\n    if (!t.naiveTimezone) {\n      err = `\"${cfg.timestampColumn}\" on ${label} is timestamp WITHOUT time zone; set naiveTimezone ('UTC' or 'Asia/Kolkata') for this table in Monitor Config`;\n    } else {\n      // interpret naive value in its source zone -> instant -> IST wall clock\n      istExpr = `((MAX(${col}) AT TIME ZONE ${lit(t.naiveTimezone)}) AT TIME ZONE ${lit(IST)})`;\n    }\n  } else if (dt === 'date') {\n    // no time component; the stored date is taken as the IST date\n    istExpr = `(MAX(${col})::timestamp)`;\n  } else {\n    err = `\"${cfg.timestampColumn}\" on ${label} has unsupported type \"${dt}\"`;\n  }\n\n  const common = [\n    `${ord} AS ord`,\n    `${lit(t.report)}::text AS report_name`,\n    `${lit(label)}::text AS table_name`,\n    `${lit(dt || '')}::text AS column_type`,\n    `${lit(t.naiveTimezone || '')}::text AS naive_timezone`,\n    `${expectedExpr} AS expected_date`,\n  ].join(', ');\n\n  if (err) {\n    return `SELECT ${common}, NULL::text AS latest_updated_at_raw, NULL::text AS latest_updated_at_ist, NULL::text AS latest_date_ist, ${lit(err)}::text AS check_error`;\n  }\n  return `SELECT ${common}, MAX(${col})::text AS latest_updated_at_raw, to_char(${istExpr}, 'YYYY-MM-DD HH24:MI:SS') AS latest_updated_at_ist, (${istExpr})::date::text AS latest_date_ist, NULL::text AS check_error FROM ${fq}`;\n});\n\nconst sql = parts.map((p) => `(${p})`).join('\\nUNION ALL\\n') + '\\nORDER BY ord;';\nreturn [{ json: { monitorError: null, sql } }];\n"
+      },
+      "id": "3a1c998d-4910-4345-a942-fb4b330e3538",
+      "name": "Build Freshness SQL1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        464,
+        544
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql }}",
+        "options": {}
+      },
+      "id": "659b6bf1-28d7-4008-8865-41105440b922",
+      "name": "Run Freshness Check1",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        672,
+        544
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "vix2VPWyDmsWLxl8",
+          "name": "Postgres account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// EVALUATE FRESHNESS\n// ============================================================================\nconst cfg = $('Monitor Config1').first().json;\nconst build = $('Build Freshness SQL1').first().json;\nconst rows = $input.all().map((i) => i.json);\n\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());\n\nlet monitorError = build.monitorError || null;\nconst failedRow = rows.find((r) => r.error);\nif (!monitorError && failedRow) monitorError = 'Freshness query failed: ' + errText(failedRow.error);\n\nconst dataRows = rows.filter((r) => r.report_name);\nif (!monitorError && dataRows.length !== cfg.tables.length) {\n  monitorError = `Expected ${cfg.tables.length} result rows, got ${dataRows.length}`;\n}\n\nconst expectedDate = (dataRows[0] && dataRows[0].expected_date) || istToday;\n\nconst results = dataRows.map((r) => {\n  let status, issue;\n  if (r.check_error) {\n    status = 'CHECK_ERROR';\n    issue = r.check_error;\n  } else if (!r.latest_date_ist) {\n    status = 'NO_DATA';\n    issue = 'No records in table, or every updatedAt value is NULL';\n  } else if (r.latest_date_ist === r.expected_date) {\n    status = 'FRESH';\n    issue = '';\n  } else if (r.latest_date_ist < r.expected_date) {\n    const days = Math.round((Date.parse(r.expected_date) - Date.parse(r.latest_date_ist)) / 86400000);\n    status = 'STALE';\n    issue = `Latest updatedAt is ${days} day(s) old (${r.latest_date_ist}); no rows were updated today (IST)`;\n  } else {\n    status = 'FUTURE_TIMESTAMP';\n    issue = `Latest updatedAt date ${r.latest_date_ist} is after today (${r.expected_date})`;\n  }\n  return {\n    crawler: cfg.crawler,\n    report: r.report_name,\n    table: r.table_name,\n    column_type: r.column_type,\n    latest_updated_at_raw: r.latest_updated_at_raw,\n    latest_updated_at_ist: r.latest_updated_at_ist ? r.latest_updated_at_ist + ' IST' : null,\n    expected_date: r.expected_date,\n    status,\n    issue,\n  };\n});\n\nconst failing = results.filter((r) => r.status !== 'FRESH');\n\nlet overall;\nif (monitorError) {\n  overall = 'MONITOR_ERROR';\n} else if (cfg.crawlerKey === 'minutes') {\n  if (failing.length === 0) overall = 'ALL_TABLES_FRESH';\n  else if (failing.length === results.length) overall = 'ALL_TABLES_STALE';\n  else overall = 'PARTIAL_DATA_STALE';\n} else {\n  if (failing.length === 0) overall = 'DATA_FRESH';\n  else if (failing.some((r) => r.status === 'CHECK_ERROR')) overall = 'CHECK_ERROR';\n  else if (failing.some((r) => r.status === 'NO_DATA')) overall = 'NO_DATA';\n  else overall = 'DATA_STALE';\n}\n\nconst needsAlert = Boolean(monitorError) || failing.length > 0;\n\n// ----------------------------- email ---------------------------------------\nconst reportsFailing = failing.map((r) => r.report).join(', ');\nconst fmtDate = (d) => {\n  try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); }\n  catch (e) { return d; }\n};\nconst statusLabel = {\n  STALE: 'Data not updated', NO_DATA: 'No data found', CHECK_ERROR: 'Check error', FUTURE_TIMESTAMP: 'Invalid timestamp',\n};\n\nconst subject = monitorError\n  ? `[Action Required] ${cfg.crawler} – Freshness check could not be completed (${fmtDate(expectedDate)})`\n  : `[Action Required] ${cfg.crawler} – ${reportsFailing} data not updated for ${fmtDate(expectedDate)}`;\n\nconst cell = 'padding:8px 12px;border-bottom:1px solid #eee;font-size:14px;color:#333';\nconst label = cell + ';color:#666;width:170px;white-space:nowrap';\n\nconst detailBlock = (r) => `\n<table cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;width:100%;max-width:640px;border:1px solid #e5e5e5;border-radius:6px;margin:12px 0\">\n  <tr><td style=\"${label}\">Crawler</td><td style=\"${cell}\"><b>${esc(r.crawler)}</b></td></tr>\n  <tr><td style=\"${label}\">Report</td><td style=\"${cell}\">${esc(r.report)}</td></tr>\n  <tr><td style=\"${label}\">Database table</td><td style=\"${cell}\"><code>${esc(r.table)}</code></td></tr>\n  <tr><td style=\"${label}\">Last updated at</td><td style=\"${cell}\">${esc(r.latest_updated_at_ist || 'No data')}</td></tr>\n  <tr><td style=\"${label}\">Expected date</td><td style=\"${cell}\">${esc(fmtDate(r.expected_date))}</td></tr>\n  <tr><td style=\"${label}\">Status</td><td style=\"${cell}\"><span style=\"background:#fdecea;color:#b3261e;padding:2px 8px;border-radius:4px;font-size:13px\">${esc(statusLabel[r.status] || r.status)}</span></td></tr>\n  <tr><td style=\"${label}\">Details</td><td style=\"${cell}\">${esc(r.issue)}</td></tr>\n</table>`;\n\nconst body = monitorError\n  ? `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> could not be completed today. The status of the data is therefore <b>unknown</b>.</p>\n     <p><b>Error:</b> ${esc(monitorError)}</p>`\n  : `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> found that the following report(s) have <b>not been updated</b> in the database for ${esc(fmtDate(expectedDate))}.</p>\n     ${failing.map(detailBlock).join('')}\n     <p style=\"margin-top:20px\"><b>Recommended action</b></p>\n     <ul style=\"margin-top:4px;color:#333\">\n       <li>Check the crawler's execution log for ${esc(fmtDate(expectedDate))}.</li>\n       <li>Verify whether the source report was available on the portal.</li>\n       <li>Re-run the crawler if required and confirm the table is updated.</li>\n     </ul>`;\n\nconst html = `\n<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#333;line-height:1.5;max-width:680px\">\n  <div style=\"background:#b3261e;color:#fff;padding:12px 16px;border-radius:6px 6px 0 0;font-size:16px\">\n    <b>Data Freshness Alert</b> &nbsp;|&nbsp; ${esc(cfg.crawler)}\n  </div>\n  <div style=\"border:1px solid #e5e5e5;border-top:none;padding:16px;border-radius:0 0 6px 6px\">\n    <p>Dear Team,</p>\n    ${body}\n    <p style=\"color:#666;font-size:13px\">Scheduled crawler run: ${esc(cfg.expectedRun)} &nbsp;•&nbsp; Check performed at: ${esc(cfg.monitorTime)}</p>\n    <p>Regards,<br><b>Data Monitoring System</b><br>GOAT Brand Labs – Analytics</p>\n    <hr style=\"border:none;border-top:1px solid #eee;margin:16px 0\">\n    <p style=\"color:#888;font-size:12px\">This is an automated message. The check is based on the latest <code>updatedAt</code> timestamp in the database. If the crawler ran but did not modify any rows, the data will also appear as not updated; please confirm with the crawler's execution log before concluding a failure.</p>\n  </div>\n</div>`;\n\nconst text = html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\\n\\s*\\n/g, '\\n').trim();\n\nreturn [{\n  json: {\n    crawler: cfg.crawler,\n    overall_status: overall,\n    expected_date: expectedDate,\n    needs_alert: needsAlert,\n    monitor_error: monitorError,\n    alert_to: cfg.alertTo,\n    email_subject: subject,\n    email_text: text,\n    email_html: html,\n    results,\n  },\n}];\n"
+      },
+      "id": "00f28cef-3599-4f82-a07a-a948f856d33a",
+      "name": "Evaluate Freshness1",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        896,
+        544
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "c2841531-7b21-41bc-866d-d48f705ec2ec",
+              "leftValue": "={{ $json.needs_alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f74b494a-955b-4d33-97d5-c580c3676cb6",
+      "name": "Needs Alert?1",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        544
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "5507071d-a8fa-40b9-b880-5840b89e6d41",
+      "name": "All Fresh – No Email1",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1360,
+        640
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "dummy.user@goatbrandlabs.com",
+        "toEmail": "={{ $json.alert_to }}",
+        "subject": "={{ $json.email_subject }}",
+        "html": "={{ $json.email_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "3a6753c7-0d26-4fda-9f9d-17033bf574a6",
+      "name": "Send Alert Email1",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1360,
+        480
+      ],
+      "webhookId": "1be4959a-a311-4a33-8d43-2efe6b686ec7",
+      "credentials": {
+        "smtp": {
+          "id": "J9j4pgn36XR6n9Oe",
+          "name": "SMTP account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// CHECK SOURCE MAILS — did the IMAP trigger see a Flipkart mail today (IST)?\n//   yes -> crawler should have run -> check all 3 tables\n//   no  -> holiday / no report -> skip, no alert\n// NOTE: workflow static data is saved only when the workflow is ACTIVE.\n// ============================================================================\nconst store = $getWorkflowStaticData('global');\nconst istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());\n\nreturn [{\n  json: {\n    istDate: istToday,\n    lastFlipkartMailDate: store.lastFlipkartMailDate || null,\n    lastFlipkartMailSubject: store.lastFlipkartMailSubject || null,\n    mailReceived: store.lastFlipkartMailDate === istToday,\n    receivedReports: ['Sales', 'ATP', 'Open PO'],\n  },\n}];\n"
+      },
+      "id": "7cff698f-a678-490e-8ff2-b34d3872c8b8",
+      "name": "Check Source Mails",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        192,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "1ec799aa-1d25-4730-a156-78ea229cf145",
+              "leftValue": "={{ $json.mailReceived }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "f0933024-bf9a-4823-bcf7-896f720b96d6",
+      "name": "Report Mail Received?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        416,
+        1440
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "84910da8-d9b7-43e2-8b51-35b5c657dc59",
+      "name": "No Report Mail Today – Skip",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        640,
+        1632
+      ]
+    },
+    {
+      "parameters": {
+        "postProcessAction": "nothing",
+        "options": {}
+      },
+      "id": "24a679a9-b439-4bc5-bf68-63e6760ef380",
+      "name": "New Mail (IMAP)",
+      "type": "n8n-nodes-base.emailReadImap",
+      "typeVersion": 2,
+      "position": [
+        -32,
+        1184
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// RECORD FLIPKART MAIL — runs whenever a new mail arrives (IMAP trigger).\n// Saves today's IST date if the mail is from Flipkart.\n// ============================================================================\nconst FROM = 'flipkart.com';   // sender address or domain of the report mails\n\nconst store = $getWorkflowStaticData('global');\nconst istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());\n\nlet matched = 0;\nfor (const item of $input.all()) {\n  const m = item.json;\n  const from = JSON.stringify(m.from || m.From || m.headers?.from || '').toLowerCase();\n  if (from.includes(FROM.toLowerCase())) {\n    matched++;\n    store.lastFlipkartMailDate = istToday;\n    store.lastFlipkartMailSubject = String(m.subject || m.Subject || '');\n  }\n}\nreturn [{ json: { matched, lastFlipkartMailDate: store.lastFlipkartMailDate || null } }];\n"
+      },
+      "id": "ed4777b5-03ff-4b6e-8bb4-2319f5aa3f0f",
+      "name": "Record Flipkart Mail",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        192,
+        1184
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "15 15 * * *"
+            }
+          ]
+        }
+      },
+      "id": "f437d7e4-3750-4c1f-873a-2fb8850c78c0",
+      "name": "Schedule Trigger2",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -32,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// MONITOR CONFIG  —  edit the `tables` list below, nothing else needs changing.\n// ----------------------------------------------------------------------------\n// schema / table : the real PostgreSQL destination table the crawler writes to\n// naiveTimezone  : ONLY used if \"updatedAt\" is `timestamp WITHOUT time zone`.\n//                  'UTC' or 'Asia/Kolkata'. Leave null for timestamptz columns.\n// ============================================================================\nconst CONFIG = {\n  \"crawler\": \"Minutes Crawler\",\n  \"crawlerKey\": \"minutes\",\n  \"expectedRun\": \"02:30 PM IST\",\n  \"monitorTime\": \"03:15 PM IST\",\n  \"alertTo\": \"intern.analytics@goatbrandlabs.com\",\n  \"timestampColumn\": \"updatedAt\",\n  \"requiredReports\": [\"Sales\", \"ATP\", \"Open PO\"],\n  \"tables\": [\n    { \"report\": \"Sales\",   \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_sales\",          \"naiveTimezone\": null },\n    { \"report\": \"ATP\",     \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_inventory\",      \"naiveTimezone\": null },\n    { \"report\": \"Open PO\", \"schema\": \"DataWarehouse\", \"table\": \"flipkart_minutes_purchase_order\", \"naiveTimezone\": null }\n  ]\n};\n\n// Guard against stray spaces in names (quoted identifiers are exact-match)\nCONFIG.timestampColumn = String(CONFIG.timestampColumn).trim();\nCONFIG.tables = CONFIG.tables.map((t) => ({\n  ...t,\n  report: String(t.report).trim(),\n  schema: String(t.schema).trim(),\n  table: String(t.table).trim(),\n  naiveTimezone: t.naiveTimezone ? String(t.naiveTimezone).trim() : null,\n}));\n\n// ---- Only check reports whose source email arrived today ----\nconst mailInfo = $('Check Source Mails').first().json;\nconst received = mailInfo.receivedReports || [];\nCONFIG.skippedReports = CONFIG.tables.map((t) => t.report).filter((r) => !received.includes(r));\nCONFIG.tables = CONFIG.tables.filter((t) => received.includes(t.report));\n\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\n\nif (!Array.isArray(CONFIG.tables) || CONFIG.tables.length === 0) {\n  throw new Error('Monitor Config: no tables configured');\n}\nif (CONFIG.requiredReports && CONFIG.skippedReports.length === 0) {\n  const have = CONFIG.tables.map((t) => t.report);\n  const missing = CONFIG.requiredReports.filter((r) => !have.includes(r));\n  if (missing.length) throw new Error('Monitor Config: missing required report(s): ' + missing.join(', '));\n}\n\nconst values = CONFIG.tables\n  .map((t, i) => `(${i + 1}, ${lit(t.schema)}, ${lit(t.table)})`)\n  .join(',\\n       ');\n\n// pg_catalog instead of information_schema: information_schema hides columns\n// the DB user has no privileges on; pg_catalog lists all.\nconst typeSql = `\nSELECT v.ord,\n       v.table_schema,\n       v.table_name,\n       r.oid IS NOT NULL AS table_exists,\n       format_type(a.atttypid, a.atttypmod) AS data_type,\n       current_database() AS connected_db,\n       current_user        AS connected_user,\n       (SELECT string_agg('[' || a2.attname || '] len=' || length(a2.attname), ', ')\n          FROM pg_catalog.pg_attribute a2\n         WHERE a2.attrelid = r.oid AND a2.attnum > 0 AND NOT a2.attisdropped\n           AND a2.attname ILIKE '%updated%') AS similar_columns\nFROM (VALUES ${values}) AS v(ord, table_schema, table_name)\nLEFT JOIN LATERAL (SELECT to_regclass(format('%I.%I', v.table_schema, v.table_name))::oid AS oid) r ON true\nLEFT JOIN pg_catalog.pg_attribute a\n       ON a.attrelid = r.oid\n      AND a.attname  = ${lit(CONFIG.timestampColumn)}\n      AND a.attnum > 0\n      AND NOT a.attisdropped\nORDER BY v.ord;`;\n\nreturn [{ json: { ...CONFIG, typeSql } }];\n"
+      },
+      "id": "a5777b38-74ed-4a07-8623-63c09d050df7",
+      "name": "Monitor Config2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        640,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.typeSql }}",
+        "options": {}
+      },
+      "id": "c13cad80-e27d-415c-a527-04a7617cb1bd",
+      "name": "Inspect Column Types2",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        864,
+        1440
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "vix2VPWyDmsWLxl8",
+          "name": "Postgres account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// BUILD FRESHNESS SQL\n// Uses the column types inspected in the previous step to pick the correct\n// timezone conversion per table, then builds ONE UNION ALL query that returns\n// one row per configured table:\n//   SELECT MAX(\"updatedAt\") ... FROM schema.table\n// Tables/columns that are missing or misconfigured become a literal row with\n// check_error set, so they are reported instead of crashing the query.\n// ============================================================================\nconst cfg = $('Monitor Config2').first().json;\nconst inputs = $input.all().map((i) => i.json);\n\nconst IST = 'Asia/Kolkata';\nconst lit = (s) => \"'\" + String(s).replace(/'/g, \"''\") + \"'\";\nconst ident = (s) => '\"' + String(s).replace(/\"/g, '\"\"') + '\"';\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\n\n// Inspection query itself failed (connection, permissions, ...)\nconst failed = inputs.find((r) => r.error);\nif (failed) {\n  return [{ json: { monitorError: 'Column-type inspection failed: ' + errText(failed.error), sql: 'SELECT 1 WHERE false;' } }];\n}\n\nconst col = ident(cfg.timestampColumn);\nconst expectedExpr = `(now() AT TIME ZONE ${lit(IST)})::date::text`;\n\nconst parts = cfg.tables.map((t, idx) => {\n  const ord = idx + 1;\n  const info = inputs.find((r) => Number(r.ord) === ord) || {};\n  const label = `${t.schema}.${t.table}`;\n  const fq = `${ident(t.schema)}.${ident(t.table)}`;\n  const dt = info.data_type || null;\n\n  // istExpr: the MAX value expressed as an IST wall-clock `timestamp`\n  let istExpr = null;\n  let err = null;\n\n  if (!info.table_exists) {\n    err = `Table ${label} not found (or not visible to the monitoring DB user)`;\n  } else if (!dt) {\n    err = `Column \"${cfg.timestampColumn}\" not found on ${label} (or monitoring DB user lacks privileges on it)`;\n  } else if (dt === 'timestamp with time zone') {\n    // timestamptz is an absolute instant -> render it in IST\n    istExpr = `(MAX(${col}) AT TIME ZONE ${lit(IST)})`;\n  } else if (dt === 'timestamp without time zone') {\n    if (!t.naiveTimezone) {\n      err = `\"${cfg.timestampColumn}\" on ${label} is timestamp WITHOUT time zone; set naiveTimezone ('UTC' or 'Asia/Kolkata') for this table in Monitor Config`;\n    } else {\n      // interpret naive value in its source zone -> instant -> IST wall clock\n      istExpr = `((MAX(${col}) AT TIME ZONE ${lit(t.naiveTimezone)}) AT TIME ZONE ${lit(IST)})`;\n    }\n  } else if (dt === 'date') {\n    // no time component; the stored date is taken as the IST date\n    istExpr = `(MAX(${col})::timestamp)`;\n  } else {\n    err = `\"${cfg.timestampColumn}\" on ${label} has unsupported type \"${dt}\"`;\n  }\n\n  const common = [\n    `${ord} AS ord`,\n    `${lit(t.report)}::text AS report_name`,\n    `${lit(label)}::text AS table_name`,\n    `${lit(dt || '')}::text AS column_type`,\n    `${lit(t.naiveTimezone || '')}::text AS naive_timezone`,\n    `${expectedExpr} AS expected_date`,\n  ].join(', ');\n\n  if (err) {\n    return `SELECT ${common}, NULL::text AS latest_updated_at_raw, NULL::text AS latest_updated_at_ist, NULL::text AS latest_date_ist, ${lit(err)}::text AS check_error`;\n  }\n  return `SELECT ${common}, MAX(${col})::text AS latest_updated_at_raw, to_char(${istExpr}, 'YYYY-MM-DD HH24:MI:SS') AS latest_updated_at_ist, (${istExpr})::date::text AS latest_date_ist, NULL::text AS check_error FROM ${fq}`;\n});\n\nconst sql = parts.map((p) => `(${p})`).join('\\nUNION ALL\\n') + '\\nORDER BY ord;';\nreturn [{ json: { monitorError: null, sql } }];\n"
+      },
+      "id": "a1489e07-69c5-4691-8b24-d005caec3f41",
+      "name": "Build Freshness SQL2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1088,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "{{ $json.sql }}",
+        "options": {}
+      },
+      "id": "db7ce8c4-8fae-40b3-a916-11c73be40087",
+      "name": "Run Freshness Check2",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1296,
+        1440
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "vix2VPWyDmsWLxl8",
+          "name": "Postgres account 3"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ============================================================================\n// EVALUATE FRESHNESS\n// ============================================================================\nconst cfg = $('Monitor Config2').first().json;\nconst build = $('Build Freshness SQL2').first().json;\nconst rows = $input.all().map((i) => i.json);\n\nconst errText = (e) => (typeof e === 'string' ? e : (e && (e.message || JSON.stringify(e))) || 'unknown error');\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());\n\nlet monitorError = build.monitorError || null;\nconst failedRow = rows.find((r) => r.error);\nif (!monitorError && failedRow) monitorError = 'Freshness query failed: ' + errText(failedRow.error);\n\nconst dataRows = rows.filter((r) => r.report_name);\nif (!monitorError && dataRows.length !== cfg.tables.length) {\n  monitorError = `Expected ${cfg.tables.length} result rows, got ${dataRows.length}`;\n}\n\nconst expectedDate = (dataRows[0] && dataRows[0].expected_date) || istToday;\n\nconst results = dataRows.map((r) => {\n  let status, issue;\n  if (r.check_error) {\n    status = 'CHECK_ERROR';\n    issue = r.check_error;\n  } else if (!r.latest_date_ist) {\n    status = 'NO_DATA';\n    issue = 'No records in table, or every updatedAt value is NULL';\n  } else if (r.latest_date_ist === r.expected_date) {\n    status = 'FRESH';\n    issue = '';\n  } else if (r.latest_date_ist < r.expected_date) {\n    const days = Math.round((Date.parse(r.expected_date) - Date.parse(r.latest_date_ist)) / 86400000);\n    status = 'STALE';\n    issue = `Latest updatedAt is ${days} day(s) old (${r.latest_date_ist}); no rows were updated today (IST)`;\n  } else {\n    status = 'FUTURE_TIMESTAMP';\n    issue = `Latest updatedAt date ${r.latest_date_ist} is after today (${r.expected_date})`;\n  }\n  return {\n    crawler: cfg.crawler,\n    report: r.report_name,\n    table: r.table_name,\n    column_type: r.column_type,\n    latest_updated_at_raw: r.latest_updated_at_raw,\n    latest_updated_at_ist: r.latest_updated_at_ist ? r.latest_updated_at_ist + ' IST' : null,\n    expected_date: r.expected_date,\n    status,\n    issue,\n  };\n});\n\nconst failing = results.filter((r) => r.status !== 'FRESH');\n\nlet overall;\nif (monitorError) {\n  overall = 'MONITOR_ERROR';\n} else if (cfg.crawlerKey === 'minutes') {\n  if (failing.length === 0) overall = 'ALL_TABLES_FRESH';\n  else if (failing.length === results.length) overall = 'ALL_TABLES_STALE';\n  else overall = 'PARTIAL_DATA_STALE';\n} else {\n  if (failing.length === 0) overall = 'DATA_FRESH';\n  else if (failing.some((r) => r.status === 'CHECK_ERROR')) overall = 'CHECK_ERROR';\n  else if (failing.some((r) => r.status === 'NO_DATA')) overall = 'NO_DATA';\n  else overall = 'DATA_STALE';\n}\n\nconst needsAlert = Boolean(monitorError) || failing.length > 0;\n\n// ----------------------------- email ---------------------------------------\nconst reportsFailing = failing.map((r) => r.report).join(', ');\nconst fmtDate = (d) => {\n  try { return new Date(d + 'T00:00:00').toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }); }\n  catch (e) { return d; }\n};\nconst statusLabel = {\n  STALE: 'Data not updated', NO_DATA: 'No data found', CHECK_ERROR: 'Check error', FUTURE_TIMESTAMP: 'Invalid timestamp',\n};\n\nconst salesRow = results.find((r) => r.report === 'Sales');\nconst lastRun = (salesRow && salesRow.latest_updated_at_ist) || 'unknown';\nconst subject = monitorError\n  ? `[Action Required] Flipkart Minutes Crawler – Freshness check could not be completed (${fmtDate(expectedDate)})`\n  : `[Action Required] Flipkart Minutes Crawler not run today – Last run: ${lastRun}`;\n\nconst cell = 'padding:8px 12px;border-bottom:1px solid #eee;font-size:14px;color:#333';\nconst label = cell + ';color:#666;width:170px;white-space:nowrap';\n\nconst detailBlock = (r) => `\n<table cellpadding=\"0\" cellspacing=\"0\" style=\"border-collapse:collapse;width:100%;max-width:640px;border:1px solid #e5e5e5;border-radius:6px;margin:12px 0\">\n  <tr><td style=\"${label}\">Crawler</td><td style=\"${cell}\"><b>${esc(r.crawler)}</b></td></tr>\n  <tr><td style=\"${label}\">Report</td><td style=\"${cell}\">${esc(r.report)}</td></tr>\n  <tr><td style=\"${label}\">Database table</td><td style=\"${cell}\"><code>${esc(r.table)}</code></td></tr>\n  <tr><td style=\"${label}\">Last updated at</td><td style=\"${cell}\">${esc(r.latest_updated_at_ist || 'No data')}</td></tr>\n  <tr><td style=\"${label}\">Expected date</td><td style=\"${cell}\">${esc(fmtDate(r.expected_date))}</td></tr>\n  <tr><td style=\"${label}\">Status</td><td style=\"${cell}\"><span style=\"background:#fdecea;color:#b3261e;padding:2px 8px;border-radius:4px;font-size:13px\">${esc(statusLabel[r.status] || r.status)}</span></td></tr>\n  <tr><td style=\"${label}\">Details</td><td style=\"${cell}\">${esc(r.issue)}</td></tr>\n</table>`;\n\nconst body = monitorError\n  ? `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> could not be completed today. The status of the data is therefore <b>unknown</b>.</p>\n     <p><b>Error:</b> ${esc(monitorError)}</p>`\n  : `<p>The scheduled data freshness check for <b>${esc(cfg.crawler)}</b> found that the crawler has <b>not updated the database today</b>, although the Flipkart report email was received.</p>\n     <p><b>Last run (Sales updatedAt):</b> ${esc(lastRun)}</p>\n     ${failing.map(detailBlock).join('')}\n     <p style=\"margin-top:20px\"><b>Recommended action</b></p>\n     <ul style=\"margin-top:4px;color:#333\">\n       <li>Check the crawler's execution log for ${esc(fmtDate(expectedDate))}.</li>\n       <li>Verify whether the source report was available on the portal.</li>\n       <li>Re-run the crawler if required and confirm the table is updated.</li>\n     </ul>`;\n\nconst html = `\n<div style=\"font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#333;line-height:1.5;max-width:680px\">\n  <div style=\"background:#b3261e;color:#fff;padding:12px 16px;border-radius:6px 6px 0 0;font-size:16px\">\n    <b>Data Freshness Alert</b> &nbsp;|&nbsp; ${esc(cfg.crawler)}\n  </div>\n  <div style=\"border:1px solid #e5e5e5;border-top:none;padding:16px;border-radius:0 0 6px 6px\">\n    <p>Dear Team,</p>\n    ${body}\n    ${(cfg.skippedReports || []).length ? `<p style=\"color:#666;font-size:13px\">Not checked today (source report email not received): ${esc(cfg.skippedReports.join(', '))}</p>` : ''}\n    <p style=\"color:#666;font-size:13px\">Scheduled crawler run: ${esc(cfg.expectedRun)} &nbsp;•&nbsp; Check performed at: ${esc(cfg.monitorTime)}</p>\n    <p>Regards,<br><b>Data Monitoring System</b><br>GOAT Brand Labs – Analytics</p>\n    <hr style=\"border:none;border-top:1px solid #eee;margin:16px 0\">\n    <p style=\"color:#888;font-size:12px\">This is an automated message. The check is based on the latest <code>updatedAt</code> timestamp in the database. If the crawler ran but did not modify any rows, the data will also appear as not updated; please confirm with the crawler's execution log before concluding a failure.</p>\n  </div>\n</div>`;\n\nconst text = html.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').replace(/\\n\\s*\\n/g, '\\n').trim();\n\nreturn [{\n  json: {\n    crawler: cfg.crawler,\n    overall_status: overall,\n    expected_date: expectedDate,\n    needs_alert: needsAlert,\n    monitor_error: monitorError,\n    alert_to: cfg.alertTo,\n    email_subject: subject,\n    email_text: text,\n    email_html: html,\n    results,\n  },\n}];\n"
+      },
+      "id": "16d2a6b3-7dbc-4c35-ac26-f6975a194d57",
+      "name": "Evaluate Freshness2",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1520,
+        1440
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 1
+          },
+          "conditions": [
+            {
+              "id": "c2841531-7b21-41bc-866d-d48f705ec2ec",
+              "leftValue": "={{ $json.needs_alert }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "fb30f7aa-c2ba-4535-8d09-9678a0d89da8",
+      "name": "Needs Alert?2",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1744,
+        1440
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "dbd0f86a-c9c9-4e21-a157-2b985808eae0",
+      "name": "All Fresh – No Email2",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1984,
+        1536
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "dummy.user@goatbrandlabs.com",
+        "toEmail": "={{ $json.alert_to }}",
+        "subject": "={{ $json.email_subject }}",
+        "html": "={{ $json.email_html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "16cec89e-f7b5-4348-a91c-5dfdc14ffaf3",
+      "name": "Send Alert Email2",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1984,
+        1376
+      ],
+      "webhookId": "1be4959a-a311-4a33-8d43-2efe6b686ec7",
+      "credentials": {
+        "smtp": {
+          "id": "J9j4pgn36XR6n9Oe",
+          "name": "SMTP account"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Monitor Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monitor Config": {
+      "main": [
+        [
+          {
+            "node": "Inspect Column Types",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inspect Column Types": {
+      "main": [
+        [
+          {
+            "node": "Build Freshness SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Freshness SQL": {
+      "main": [
+        [
+          {
+            "node": "Run Freshness Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Freshness Check": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Freshness",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Freshness": {
+      "main": [
+        [
+          {
+            "node": "Needs Alert?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Alert?": {
+      "main": [
+        [
+          {
+            "node": "Send Alert Email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Fresh – No Email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger1": {
+      "main": [
+        [
+          {
+            "node": "Monitor Config1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monitor Config1": {
+      "main": [
+        [
+          {
+            "node": "Inspect Column Types1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inspect Column Types1": {
+      "main": [
+        [
+          {
+            "node": "Build Freshness SQL1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Freshness SQL1": {
+      "main": [
+        [
+          {
+            "node": "Run Freshness Check1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Freshness Check1": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Freshness1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Freshness1": {
+      "main": [
+        [
+          {
+            "node": "Needs Alert?1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Alert?1": {
+      "main": [
+        [
+          {
+            "node": "Send Alert Email1",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Fresh – No Email1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check Source Mails": {
+      "main": [
+        [
+          {
+            "node": "Report Mail Received?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report Mail Received?": {
+      "main": [
+        [
+          {
+            "node": "Monitor Config2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "No Report Mail Today – Skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New Mail (IMAP)": {
+      "main": [
+        [
+          {
+            "node": "Record Flipkart Mail",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule Trigger2": {
+      "main": [
+        [
+          {
+            "node": "Check Source Mails",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Monitor Config2": {
+      "main": [
+        [
+          {
+            "node": "Inspect Column Types2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Inspect Column Types2": {
+      "main": [
+        [
+          {
+            "node": "Build Freshness SQL2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Freshness SQL2": {
+      "main": [
+        [
+          {
+            "node": "Run Freshness Check2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Freshness Check2": {
+      "main": [
+        [
+          {
+            "node": "Evaluate Freshness2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Evaluate Freshness2": {
+      "main": [
+        [
+          {
+            "node": "Needs Alert?2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Alert?2": {
+      "main": [
+        [
+          {
+            "node": "Send Alert Email2",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "All Fresh – No Email2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "87f539f78ce7a80115555c991ff50f93c6ea66bf668a1b55bd9482aa15db20fb"
+  }
+}
